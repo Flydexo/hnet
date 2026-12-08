@@ -142,9 +142,17 @@ def main(cfg: DictConfig) -> None:
         cfg.data.name, split=cfg.data.split, token=os.getenv("HF_TOKEN") or None
     )
     dataset = dataset.shuffle(seed=cfg.data.shuffle_seed).with_format("torch")
+
+    train_set, test_set = torch.utils.data.dataset.random_split(dataset, [0.8, 0.2])
+    
     dataloader = DataLoader(
-        dataset, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
+        train_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
     )
+
+    test_dataloader = DataLoader(
+        test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
+    )
+    
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr)
     ce_loss = nn.CrossEntropyLoss()
     total_params = sum(p.numel() for p in model.parameters())
@@ -153,6 +161,7 @@ def main(cfg: DictConfig) -> None:
     trackio.init(
         project=cfg.trackio.project,
         name=cfg.trackio.run_name,
+        server_url=os.getenv("TRACKIO_SERVER_URL"),
         config={
             **OmegaConf.to_container(cfg, resolve=True),
             "total_params": total_params,
@@ -160,6 +169,7 @@ def main(cfg: DictConfig) -> None:
         },
     )
     try:
+        L = len(dataloader)
         for i, batch in enumerate(dataloader):
             sequences = batch["sequence"]
             encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
@@ -171,7 +181,7 @@ def main(cfg: DictConfig) -> None:
             target = input_ids[..., 1:]
             cross_entropy = ce_loss(logits, target)
             routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
-            batch_loss = cross_entropy + routing_loss
+            batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
             batch_loss.backward()
             optimizer.step()
             optimizer.zero_grad()
@@ -186,7 +196,28 @@ def main(cfg: DictConfig) -> None:
                 },
                 step=i,
             )
-            print(loss_value, cross_entropy_value, f"{i / len(dataloader) * 100}%")
+            
+            print(loss_value, cross_entropy_value, f"{i / L * 100}%")
+            
+        for i, batch in enumerate(test_dataloader):
+            sequences = batch["sequence"]
+            encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
+            padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
+            chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
+            input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+            logits, p, b = model(input_ids)
+            logits = logits[:, :-1, :].transpose(-2, -1)
+            target = input_ids[..., 1:]
+            cross_entropy = ce_loss(logits, target)
+            cross_entropy_value = cross_entropy.item()
+            trackio.log(
+                {
+                    "test/cross_entropy": cross_entropy_value,
+                },
+                step=i,
+            )
+            
+
     finally:
         trackio.finish()
 

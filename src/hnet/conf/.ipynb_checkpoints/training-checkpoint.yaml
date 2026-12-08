@@ -1,0 +1,14 @@
+device: cuda
+
+optimizer:
+  lr: 0.001
+
+data:
+  name: harari/human_grch38_segment_sample
+  split: train
+  shuffle_seed: 42
+  batch_size: 1
+  num_workers: 1
+
+trackio:
+  project: hnet

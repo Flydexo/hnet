@@ -1,4 +1,4 @@
-device: mps
+device: cuda 
 
 optimizer:
   lr: 0.001

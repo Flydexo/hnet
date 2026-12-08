@@ -14,6 +14,7 @@ model:
 
 loss:
   compression_ratio: 3
+  ratio_loss_coefficient: 0.03
 
 trackio:
   run_name: hnet
