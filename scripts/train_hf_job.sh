@@ -108,7 +108,7 @@ git archive --format=tar.gz "$revision" -- \
     src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
     > "$bundle_dir/source.tar.gz"
 
-image=ghcr.io/astral-sh/uv:0.12.1-python3.13-bookworm
+image=ghcr.io/astral-sh/uv:0.13.13-python3.13-trixie
 if "$dry_run"; then
     printf 'Source commit %s\nArtifacts %s/%s\n' "$revision" "$bucket_uri" "$run_path"
     printf ' %q' hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$@"
