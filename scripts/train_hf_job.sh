@@ -3,11 +3,12 @@ set -euo pipefail
 
 usage() {
     cat <<'HELP'
-Usage: scripts/train_hf_job.sh [--dry-run] <namespace>/<bucket> [Hydra overrides ...]
+Usage: scripts/train_hf_job.sh [--dry-run] <namespace>/<bucket> [--] [Hydra overrides ...]
 
 Launch H-Net training on Hugging Face Jobs from the current Git commit.
 The bucket must exist and be writable. The script uploads the source snapshot
 and writes the run's checkpoint and local Trackio logs under hnet-runs/.
+Example: scripts/train_hf_job.sh org/bucket -- optimizer.lr=0.0003 model.n_layers=4
 
 HNET_JOB_FLAVOR        GPU flavor (default: a10g-small)
 HNET_JOB_TIMEOUT       Maximum job duration (default: 10m)
@@ -30,6 +31,9 @@ if [[ ! "${1:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
 fi
 bucket=$1
 shift
+if [[ "${1:-}" == -- ]]; then
+    shift
+fi
 
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
@@ -81,8 +85,36 @@ trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
 nvidia-smi
 uv sync --locked --no-dev
 uv run --no-sync python -c '
+import os
+from urllib.parse import urljoin
+
+import httpx2
 import torch
 from hnet.ema_kernels import decoder_ema, ema_backend
+from trackio.utils import parse_trackio_server_url
+
+server_url = os.getenv("TRACKIO_SERVER_URL")
+if server_url:
+    base_url, write_token = parse_trackio_server_url(server_url)
+    write_token = write_token or os.getenv("TRACKIO_WRITE_TOKEN")
+    headers = {"X-Trackio-Write-Token": write_token} if write_token else {}
+    try:
+        response = httpx2.get(
+            urljoin(base_url.rstrip("/") + "/", "version"),
+            headers=headers,
+            timeout=5,
+            follow_redirects=False,
+        )
+    except httpx2.RequestError as error:
+        print(f"Trackio version check failed ({type(error).__name__}).")
+    else:
+        ray_id = response.headers.get("CF-Ray", "unavailable")
+        mitigated = response.headers.get("CF-Mitigated") == "challenge"
+        print(
+            f"Trackio version check returned HTTP {response.status_code} "
+            f"(Cloudflare Ray ID: {ray_id}, challenge: {mitigated})."
+        )
+
 
 device = torch.device("cuda")
 if not torch.cuda.is_available():
@@ -97,8 +129,8 @@ torch.testing.assert_close(h, torch.ones_like(h))
 torch.testing.assert_close(p.grad, torch.zeros_like(p))
 print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA")
 '
-uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" "$@" \
-    device=cuda "checkpoint_path=$artifact_dir/model.pt"
+uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" \
+    device=cuda "checkpoint_path=$artifact_dir/model.pt" "$@"
 REMOTE
 )
 
