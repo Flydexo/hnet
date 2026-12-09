@@ -33,8 +33,6 @@ class RoPE(nn.Module):
 
         cos = self.cos[0:T,...]
         sin = self.sin[0:T,...]
-
-        print(x_even.shape, cos.shape)
         
         re = x_even * cos - x_odd * sin
         ro = x_even * sin + x_odd * cos
