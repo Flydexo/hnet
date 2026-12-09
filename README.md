@@ -34,17 +34,18 @@ Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
 ```
 
 The launcher uses the current Git commit and installs the dependencies from
-`uv.lock`. It defaults to one NVIDIA L4 with a two-hour timeout. Override these
-with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`, and pass model or data overrides
-after the bucket name. The job starts detached and prints the job ID and the
-command for downloading its outputs. The bucket stores `model.pt` and local
+`uv.lock`. It defaults to `a10g-small` (one NVIDIA A10G) with a 10-minute
+timeout. Override these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
+model or data overrides after the bucket name. The job starts detached and prints the job ID and the
+command for downloading its outputs. The bucket stores `model.pt` and any local
 Trackio logs. Follow live output with `hf jobs logs --follow JOB_ID`. Set
 `HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
 
-Export `TRACKIO_SERVER_URL` and, if needed, `TRACKIO_WRITE_TOKEN` to send
-metrics to your Trackio server. The launcher passes them and any exported
-`HF_TOKEN` as encrypted secrets. To use the credentials in the repository's
-dotenv file, set `HNET_JOB_SECRETS_FILE=.env` when invoking the launcher.
+The launcher sends the repository's `.env` as encrypted job secrets and uses its
+`TRACKIO_SERVER_URL` to send metrics to Trackio. Set `TRACKIO_WRITE_TOKEN` there
+if your server requires it. Exported values for `HF_TOKEN`, `TRACKIO_SERVER_URL`,
+and `TRACKIO_WRITE_TOKEN` are used when the file leaves those keys unset.
+Set `HNET_JOB_SECRETS_FILE` to use a different file.
 See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-training).
 
 ## TODO

@@ -9,10 +9,10 @@ Launch H-Net training on Hugging Face Jobs from the current Git commit.
 The bucket must exist and be writable. The script uploads the source snapshot
 and writes the run's checkpoint and local Trackio logs under hnet-runs/.
 
-HNET_JOB_FLAVOR        GPU flavor (default: l4x1)
-HNET_JOB_TIMEOUT       Maximum job duration (default: 2h)
+HNET_JOB_FLAVOR        GPU flavor (default: a10g-small)
+HNET_JOB_TIMEOUT       Maximum job duration (default: 10m)
 HNET_JOB_NAMESPACE     Optional Hugging Face organization billed for the job
-HNET_JOB_SECRETS_FILE  Optional dotenv file forwarded as encrypted Job secrets
+HNET_JOB_SECRETS_FILE  Dotenv file forwarded as encrypted Job secrets (default: .env)
 HELP
 }
 
@@ -33,8 +33,8 @@ shift
 
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
-flavor=${HNET_JOB_FLAVOR:-l4x1}
-timeout=${HNET_JOB_TIMEOUT:-2h}
+flavor=${HNET_JOB_FLAVOR:-a10g-small}
+timeout=${HNET_JOB_TIMEOUT:-10m}
 bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/hnet-job.XXXXXXXX")
 trap 'rm -rf -- "$bundle_dir"' EXIT
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:8}-${bundle_dir##*.}"
@@ -49,15 +49,18 @@ job_options=(
 if [[ -n "${HNET_JOB_NAMESPACE:-}" ]]; then
     job_options+=(--namespace "$HNET_JOB_NAMESPACE")
 fi
-if [[ -n "${HNET_JOB_SECRETS_FILE:-}" ]]; then
-    if [[ ! -r "$HNET_JOB_SECRETS_FILE" ]]; then
-        printf 'Cannot read secrets file %s\n' "$HNET_JOB_SECRETS_FILE" >&2
-        exit 2
-    fi
-    job_options+=(--secrets-file "$HNET_JOB_SECRETS_FILE")
+secrets_file=${HNET_JOB_SECRETS_FILE:-.env}
+if [[ -r "$secrets_file" ]]; then
+    job_options+=(--secrets-file "$secrets_file")
+elif [[ -n "${HNET_JOB_SECRETS_FILE:-}" || -e "$secrets_file" ]]; then
+    printf 'Cannot read secrets file %s\n' "$secrets_file" >&2
+    exit 2
 fi
 for secret in HF_TOKEN TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN; do
-    if [[ -n "${!secret:-}" ]]; then
+    if [[ -n "${!secret:-}" ]] && {
+        [[ ! -r "$secrets_file" ]] ||
+        ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?${secret}[[:space:]]*=" "$secrets_file"
+    }; then
         job_options+=(--secrets "$secret")
     fi
 done
