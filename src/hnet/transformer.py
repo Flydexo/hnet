@@ -49,7 +49,7 @@ class MultiHeadAttention(nn.Module):
 
         self.register_buffer(
             "causal_mask",
-             torch.ones(context_len, context_len).tril(),
+             torch.ones(context_len, context_len, dtype=torch.bool).triu(diagonal=1),
              persistent=False
         )
 
@@ -58,16 +58,14 @@ class MultiHeadAttention(nn.Module):
         self.mla = torch.nn.MultiheadAttention(d_hidden, n_heads, bias=False, batch_first=True)
 
     def forward(self, x, mask=None):
-        B, T, C = x.shape
-        
-        q,k,v = self.qkv(x).split(self.d_hidden, dim=-1)
-
-        attention_mask = self.causal_mask[:T,:T]
-
+        length = x.shape[1]
+        attention_mask = self.causal_mask[:length, :length]
         if mask is not None:
-            attention_mask = attention_mask*mask
+            attention_mask = attention_mask | (mask == 0)
 
-        output, _ = self.mla(q,k,v,attn_mask=attention_mask,is_causal=True)
+        output, _ = self.mla(
+            x, x, x, attn_mask=attention_mask, need_weights=False, is_causal=mask is None
+        )
         return output
 
 class NormedAttention(nn.Module):

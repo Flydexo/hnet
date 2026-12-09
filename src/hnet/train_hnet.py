@@ -14,6 +14,7 @@ from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
+from hnet.ema_kernels import decoder_ema, ema_backend
 from hnet.transformer import Transformer
 
 TOKENIZER = {"<pad>": 0, "A": 1, "T": 2, "C": 3, "G": 4, "N": 5}
@@ -49,17 +50,7 @@ class Decoder(nn.Module):
         self.linear = nn.Linear(d_hidden, d_hidden)
 
     def forward(self, z, p, b, x):
-        p = p.unsqueeze(-1)
-        states = [z[:, 0, :]]
-
-        for t in range(1, z.shape[1]):
-            states.append(
-                p[:, t] * z[:, t, :]
-                + (1 - p[:, t]) * states[-1]
-            )
-
-        smooth_z = torch.stack(states, dim=1)
-        p = p.squeeze(-1)
+        smooth_z = decoder_ema(z, p[:, :z.shape[1]])
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
 
@@ -165,6 +156,7 @@ def main(cfg: DictConfig) -> None:
         server_url=os.getenv("TRACKIO_SERVER_URL"),
         config={
             **OmegaConf.to_container(cfg, resolve=True),
+            "ema_backend": ema_backend(device),
             "total_params": total_params,
             "trainable_params": trainable_params,
         },
