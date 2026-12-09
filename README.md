@@ -20,3 +20,15 @@ length is divisible by `model.context_len`.
 
 Trackio records the resolved configuration, parameter counts, and per-step
 training loss. H-Net also records cross-entropy and ratio loss separately.
+
+
+## TODO
+- [ ] profiling/optimizations
+    - [ ] log flops
+    - [ ] flashattention2
+    - [ ] EMA
+    - [ ] mixed precision
+    - [ ] other?
+- [ ] use scratch for dataset
+- [ ] full DNA run
+- [ ] arc agi 1 & 2
