@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage: scripts/train_hf_job.sh [--dry-run] <namespace>/<bucket> [Hydra overrides ...]
+
+Launch H-Net training on Hugging Face Jobs from the current Git commit.
+The bucket must exist and be writable. The script uploads the source snapshot
+and writes the run's checkpoint and local Trackio logs under hnet-runs/.
+
+HNET_JOB_FLAVOR        GPU flavor (default: l4x1)
+HNET_JOB_TIMEOUT       Maximum job duration (default: 2h)
+HNET_JOB_NAMESPACE     Optional Hugging Face organization billed for the job
+HNET_JOB_SECRETS_FILE  Optional dotenv file forwarded as encrypted Job secrets
+HELP
+}
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+esac
+dry_run=false
+if [[ "${1:-}" == --dry-run ]]; then
+    dry_run=true
+    shift
+fi
+if [[ ! "${1:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    usage >&2
+    exit 2
+fi
+bucket=$1
+shift
+
+cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
+revision=$(git rev-parse HEAD)
+flavor=${HNET_JOB_FLAVOR:-l4x1}
+timeout=${HNET_JOB_TIMEOUT:-2h}
+bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/hnet-job.XXXXXXXX")
+trap 'rm -rf -- "$bundle_dir"' EXIT
+run_id="$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:8}-${bundle_dir##*.}"
+run_path="hnet-runs/$run_id"
+bucket_uri="hf://buckets/$bucket"
+
+job_options=(
+    --flavor "$flavor" --timeout "$timeout" --detach
+    --label "revision=$revision"
+    --volume "$bucket_uri:/hnet-bucket"
+)
+if [[ -n "${HNET_JOB_NAMESPACE:-}" ]]; then
+    job_options+=(--namespace "$HNET_JOB_NAMESPACE")
+fi
+if [[ -n "${HNET_JOB_SECRETS_FILE:-}" ]]; then
+    if [[ ! -r "$HNET_JOB_SECRETS_FILE" ]]; then
+        printf 'Cannot read secrets file %s\n' "$HNET_JOB_SECRETS_FILE" >&2
+        exit 2
+    fi
+    job_options+=(--secrets-file "$HNET_JOB_SECRETS_FILE")
+fi
+for secret in HF_TOKEN TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN; do
+    if [[ -n "${!secret:-}" ]]; then
+        job_options+=(--secrets "$secret")
+    fi
+done
+
+run_command=$(cat <<'REMOTE'
+set -euo pipefail
+artifact_dir="/hnet-bucket/$1"
+run_id=$2
+shift 2
+
+cd "$(mktemp -d)"
+tar -xzf "$artifact_dir/source.tar.gz"
+export TRACKIO_DIR="$PWD/trackio"
+export PYTHONUNBUFFERED=1
+mkdir -p "$TRACKIO_DIR"
+trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
+
+nvidia-smi
+uv sync --locked --no-dev
+uv run --no-sync python -c '
+import torch
+from hnet.ema_kernels import decoder_ema, ema_backend
+
+device = torch.device("cuda")
+if not torch.cuda.is_available():
+    raise SystemExit(f"Locked PyTorch requires a working CUDA {torch.version.cuda} driver.")
+if not torch.cuda.is_bf16_supported(including_emulation=False) or ema_backend(device) != "triton":
+    raise SystemExit("H-Net training requires native BF16 and Triton on this GPU.")
+z = torch.ones((1, 129, 33), device=device, dtype=torch.bfloat16, requires_grad=True)
+p = torch.full((1, 129), 0.5, device=device, requires_grad=True)
+h = decoder_ema(z, p)
+h.sum().backward()
+torch.testing.assert_close(h, torch.ones_like(h))
+torch.testing.assert_close(p.grad, torch.zeros_like(p))
+print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA")
+'
+uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" "$@" \
+    device=cuda "checkpoint_path=$artifact_dir/model.pt"
+REMOTE
+)
+
+git archive --format=tar.gz "$revision" -- \
+    .python-version README.md pyproject.toml uv.lock \
+    src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/ema_kernels.py \
+    src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
+    > "$bundle_dir/source.tar.gz"
+
+image=ghcr.io/astral-sh/uv:0.12.1-python3.13-bookworm
+if "$dry_run"; then
+    printf 'Source commit %s\nArtifacts %s/%s\n' "$revision" "$bucket_uri" "$run_path"
+    printf ' %q' hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$@"
+    printf '\n'
+    exit 0
+fi
+
+hf buckets cp "$bundle_dir/source.tar.gz" "$bucket_uri/$run_path/source.tar.gz"
+printf 'Artifacts will be available at %s/%s\n' "$bucket_uri" "$run_path"
+printf 'Download command: hf buckets sync %q %q\n' "$bucket_uri/$run_path" "./outputs/$run_id"
+hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$@"

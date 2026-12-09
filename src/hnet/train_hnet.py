@@ -193,6 +193,18 @@ def main(cfg: DictConfig) -> None:
             
             print(loss_value, cross_entropy_value, f"{i / L * 100}%")
             
+        if cfg.checkpoint_path is not None:
+            checkpoint_path = Path(get_original_cwd()) / cfg.checkpoint_path
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "model_config": OmegaConf.to_container(cfg.model, resolve=True),
+                },
+                checkpoint_path,
+            )
+            print(f"Saved checkpoint to {checkpoint_path}")
+
         for i, batch in enumerate(test_dataloader):
             sequences = batch["sequence"]
             encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]

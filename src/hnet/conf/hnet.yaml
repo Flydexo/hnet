@@ -18,3 +18,5 @@ loss:
 
 trackio:
   run_name: hnet
+
+checkpoint_path: null

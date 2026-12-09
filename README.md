@@ -22,6 +22,31 @@ Trackio records the resolved configuration, parameter counts, and per-step
 training loss. H-Net also records cross-entropy and ratio loss separately.
 
 
+## Hugging Face Jobs
+
+Authenticate with `hf auth login` and use a writable [Hugging Face Storage
+Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
+`hf buckets create YOUR_NAMESPACE/hnet-runs --private` if needed.
+
+```sh
+./scripts/train_hf_job.sh --dry-run YOUR_NAMESPACE/hnet-runs
+./scripts/train_hf_job.sh YOUR_NAMESPACE/hnet-runs data.batch_size=1
+```
+
+The launcher uses the current Git commit and installs the dependencies from
+`uv.lock`. It defaults to one NVIDIA L4 with a two-hour timeout. Override these
+with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`, and pass model or data overrides
+after the bucket name. The job starts detached and prints the job ID and the
+command for downloading its outputs. The bucket stores `model.pt` and local
+Trackio logs. Follow live output with `hf jobs logs --follow JOB_ID`. Set
+`HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
+
+Export `TRACKIO_SERVER_URL` and, if needed, `TRACKIO_WRITE_TOKEN` to send
+metrics to your Trackio server. The launcher passes them and any exported
+`HF_TOKEN` as encrypted secrets. To use the credentials in the repository's
+dotenv file, set `HNET_JOB_SECRETS_FILE=.env` when invoking the launcher.
+See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-training).
+
 ## TODO
 - [ ] profiling/optimizations
     - [ ] log flops
