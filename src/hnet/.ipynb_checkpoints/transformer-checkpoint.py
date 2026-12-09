@@ -6,16 +6,12 @@ from functools import reduce
 from torch.utils.data import DataLoader
 from torch.nn.utils.rnn import pad_sequence
 
-class MultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len):
+class RoPE(nn.Module):
+    def __init__(self, d_hidden, context_len):
         super().__init__()
-        self.n_heads = n_heads
-        self.d_hidden = d_hidden
-        self.qkv = nn.Linear(d_hidden, 3*d_hidden, bias=False)
-        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
-        self.d_head = d_hidden // n_heads
         self.context_len = context_len
-        theta = 10000 ** (-torch.arange(0, self.d_head, 2) / self.d_head)
+        self.d_hidden = d_hidden
+        theta = 10000 ** (-torch.arange(0, self.d_hidden, 2) / self.d_hidden)
         positions = torch.arange(0, self.context_len)
         A = positions.unsqueeze(1) * theta.unsqueeze(0)
         self.register_buffer(
@@ -28,54 +24,51 @@ class MultiHeadAttention(nn.Module):
              A.sin(),
             persistent=False
         )
-        self.scale = self.d_head ** -0.5
 
-        self.register_buffer(
-            "causal_mask",
-             torch.ones(context_len, context_len).tril(),
-            persistent=False
-        )
-
-        assert d_hidden % n_heads == 0
-        assert self.d_head % 2 == 0
-
-
-    def _apply_rope(self, x):
-        B, H, T, D = x.shape
+    def forward(self, x):
+        #B, H, T, D = x.shape
+        B, T, D = x.shape
         x_even = x[...,::2]
         x_odd = x[...,1::2]
 
         cos = self.cos[0:T,...]
         sin = self.sin[0:T,...]
 
+        print(x_even.shape, cos.shape)
+        
         re = x_even * cos - x_odd * sin
         ro = x_even * sin + x_odd * cos
 
         return torch.stack((re, ro), dim=-1).flatten(start_dim=-2, end_dim=-1)
 
-    def forward(self, x, mask=1):
-        B, T, C = x.shape
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_hidden, n_heads, context_len):
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_hidden = d_hidden
 
-        assert T <= self.context_len
+        self.register_buffer(
+            "causal_mask",
+             torch.ones(context_len, context_len).tril(),
+             persistent=False
+        )
+
+        assert d_hidden % n_heads == 0
+
+        self.mla = torch.nn.MultiheadAttention(d_hidden, n_heads, bias=False, batch_first=True)
+
+    def forward(self, x, mask=None):
+        B, T, C = x.shape
         
         q,k,v = self.qkv(x).split(self.d_hidden, dim=-1)
 
-        k = k.view(B,T,self.n_heads,-1).transpose(1,2)
-        q = q.view(B,T,self.n_heads,-1).transpose(1,2)
-        v = v.view(B,T,self.n_heads,-1).transpose(1,2)
+        attention_mask = self.causal_mask[:T,:T]
 
-        q = self._apply_rope(q)
-        k = self._apply_rope(k)
+        if mask is not None:
+            attention_mask = attention_mask*mask
 
-        attention_mask = self.causal_mask[:T,:T]*mask
-        
-        qk = (q@k.transpose(-1,-2))*self.scale
-        qk = qk.masked_fill(attention_mask == 0, float("-inf"))
-        output = F.softmax(qk, dim=-1)
-        output = output@v
-        output = output.transpose(1,2).reshape(B, T, -1)
-        
-        return self.w(output)
+        output, _ = self.mla(q,k,v,attn_mask=attention_mask,is_causal=True)
+        return output
 
 class NormedAttention(nn.Module):
     def __init__(self, d_hidden, n_heads, context_len):
@@ -115,14 +108,16 @@ class Transformer(nn.Module):
     def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len):
         super().__init__()
         self.embedding = nn.Embedding(dict_size, d_hidden)
+        self.rope = RoPE(d_hidden, context_len)
         self.layers = nn.ModuleList([TransformerBlock(d_hidden, n_heads, context_len)  for _ in range(n_layers)])
         self.norm = nn.LayerNorm(d_hidden)
 
-    def compute_hidden_layer(self, x, mask=1, embed=True):
+    def compute_hidden_layer(self, x, mask=None, embed=True):
         if embed:
             x = self.embedding(x)
+        x = self.rope(x)
         output  = reduce(lambda x, layer: layer(x, mask), self.layers, x)
         return self.norm(output)
 
-    def forward(self, x, mask=1, embed=True):
+    def forward(self, x, mask=None, embed=True):
         return self.compute_hidden_layer(x, mask, embed)@self.embedding.weight.T

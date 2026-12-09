@@ -37,7 +37,8 @@ class Encoder(nn.Module):
             (torch.tensor([1]).to(p.device).unsqueeze(1).expand(p.shape[0], 1), p),
             dim=1,
         )
-        b = p >= 0.5
+        with torch.autocast("cuda", enabled=False):
+            b = (p.float()) >= 0.5
         x = pad_sequence([x[i][b[i]] for i in range(x.shape[0])], batch_first=True)
         return x, p, b
 
@@ -62,8 +63,8 @@ class Decoder(nn.Module):
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
 
-        b = b.to(torch.int64)
-        chunk_indices = b.long().cumsum(dim=1) - 1
+        b = b.long()
+        chunk_indices = b.cumsum(dim=1) - 1
         batch_indices = torch.arange(smooth_z.shape[0], device=smooth_z.device).unsqueeze(1)
         z = smooth_z[batch_indices, chunk_indices]
         z = ste_c * z
@@ -176,12 +177,13 @@ def main(cfg: DictConfig) -> None:
             padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
             chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
             input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
-            logits, p, b = model(input_ids)
-            logits = logits[:, :-1, :].transpose(-2, -1)
-            target = input_ids[..., 1:]
-            cross_entropy = ce_loss(logits, target)
-            routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
-            batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
+            with torch.autocast("cuda", torch.bfloat16):
+                logits, p, b = model(input_ids)
+                logits = logits[:, :-1, :].transpose(-2, -1)
+                target = input_ids[..., 1:]
+                cross_entropy = ce_loss(logits, target)
+                routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
+                batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
             batch_loss.backward()
             optimizer.step()
             optimizer.zero_grad()
