@@ -54,15 +54,22 @@ server's security events to identify where the request was blocked.
 See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-training).
 
 ## TODO
-- [ ] profiling/optimizations
-    - [ ] log flops
-    - [ ] flashattention2
-    - [ ] EMA
-    - [ ] mixed precision
-    - [ ] other?
+- [x] profiling/optimizations
+    - [x] log flops
+    - [x] flashattention2
+    - [x] EMA
+    - [x] mixed precision
+    - [ ] torch.compile max-autotune
+    - [ ] fused kernels/graphs
+- [ ] to fix
+  - [ ] fix VLA (RoPE, EMA)
+- [ ] QK-Norm, GQA, sliding-window attention
+- [ ] ablations + scaling laws
 - [ ] use scratch for dataset
 - [ ] full DNA run
 - [ ] arc agi 1 & 2
+- [ ] pixel art 
+- [ ] svg
 - [ ] Muon & other optimizers
 
 

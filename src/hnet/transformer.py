@@ -50,6 +50,7 @@ class MultiHeadAttention(nn.Module):
         self.d_head = d_hidden // n_heads
         self.context_len = context_len
         self.scale = self.d_head ** -0.5
+        self.rope = RoPE(d_hidden, context_len)
 
         self.register_buffer(
             "causal_mask",
@@ -64,6 +65,8 @@ class MultiHeadAttention(nn.Module):
 
 
     def forward(self, x, cu=None):
+        x = self.rope(x)
+
         B, T, C = x.shape
 
         assert T <= self.context_len
@@ -81,7 +84,7 @@ class MultiHeadAttention(nn.Module):
 class NormedAttention(nn.Module):
     def __init__(self, d_hidden, n_heads, context_len, varlen=False):
         super().__init__()
-        self.norm = nn.LayerNorm(d_hidden)
+        self.norm = nn.RMSNorm(d_hidden)
         if varlen:
             self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len)
         else:
@@ -94,12 +97,8 @@ class NormedAttention(nn.Module):
 class NormedFFN(nn.Module):
     def __init__(self, d_hidden):
         super().__init__()
-        self.norm = nn.LayerNorm(d_hidden)
-        self.ffn = nn.Sequential(
-            nn.Linear(d_hidden, d_hidden),
-            nn.ReLU(),
-            nn.Linear(d_hidden, d_hidden)
-        )
+        self.norm = nn.RMSNorm(d_hidden)
+        self.ffn = SwiGLU(d_hidden)
 
     def forward(self, x, cu):
         return self.ffn(self.norm(x))
@@ -155,17 +154,13 @@ class Transformer(nn.Module):
     def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False):
         super().__init__()
         self.embedding = nn.Embedding(dict_size, d_hidden)
-        if not varlen:
-            self.rope = RoPE(d_hidden, context_len)
         self.layers = nn.ModuleList([TransformerBlock(d_hidden, n_heads, context_len, varlen)  for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d_hidden)
+        self.norm = nn.RMSNorm(d_hidden)
         self.varlen = varlen
 
     def compute_hidden_layer(self, x, embed=True, cu=None):
         if embed:
             x = self.embedding(x)
-        if not self.varlen:
-            x = self.rope(x)
         output  = reduce(lambda x, layer: layer(x, cu), self.layers, x)
         return self.norm(output)
 
