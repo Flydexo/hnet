@@ -188,7 +188,7 @@ def main(cfg: DictConfig) -> None:
             optimizer.zero_grad()
             end.record()
             events.append((start, end))
-            lengths.append(input_ids.shape[0]*input_ids.shape[1])
+            lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
             vram.append(torch.cuda.max_memory_allocated())
             if i == limit:
                 break
