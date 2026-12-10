@@ -64,3 +64,12 @@ See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-
 - [ ] full DNA run
 - [ ] arc agi 1 & 2
 - [ ] Muon & other optimizers
+
+
+# Optimization
+
+Baseline: 
+```
+Tok/s: 125,145
+Peak VRAM: 365.0 MB
+```
