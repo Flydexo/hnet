@@ -147,7 +147,9 @@ class VariableLengthMultiHeadAttention(nn.Module):
 
         output = varlen_attn(q, k, v, cu, cu, self.context_len, self.context_len, window_size=(-1, 0))
 
-        return output
+        print(x.shape, output.shape)
+
+        return output.reshape(C, D)
 
 class Transformer(nn.Module):
     def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False):
