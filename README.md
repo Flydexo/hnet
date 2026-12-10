@@ -63,3 +63,4 @@ See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-
 - [ ] use scratch for dataset
 - [ ] full DNA run
 - [ ] arc agi 1 & 2
+- [ ] Muon & other optimizers

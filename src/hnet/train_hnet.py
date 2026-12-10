@@ -136,7 +136,7 @@ def main(cfg: DictConfig) -> None:
     dataset = dataset.shuffle(seed=cfg.data.shuffle_seed).with_format("torch")
 
     train_set, test_set = torch.utils.data.dataset.random_split(dataset, [0.8, 0.2])
-    
+
     dataloader = DataLoader(
         train_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
     )
@@ -144,7 +144,7 @@ def main(cfg: DictConfig) -> None:
     test_dataloader = DataLoader(
         test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
     )
-    
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr)
     ce_loss = nn.CrossEntropyLoss()
     total_params = sum(p.numel() for p in model.parameters())
@@ -162,8 +162,15 @@ def main(cfg: DictConfig) -> None:
         },
     )
     try:
-        L = len(dataloader)
+        # L = len(dataloader)
+        limit = 100
+        events = []
+        lengths = []
+        vram = []
         for i, batch in enumerate(dataloader):
+            start = torch.cuda.Event(enable_timing=True)
+            end = torch.cuda.Event(enable_timing=True)
+            start.record()
             sequences = batch["sequence"]
             encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
             padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
@@ -179,50 +186,67 @@ def main(cfg: DictConfig) -> None:
             batch_loss.backward()
             optimizer.step()
             optimizer.zero_grad()
+            end.record()
+            events.append((start, end))
+            lengths.append(input_ids.shape[0]*input_ids.shape[1])
+            vram.append(torch.cuda.max_memory_allocated())
+            if i == limit:
+                break
 
-            loss_value = batch_loss.item()
-            cross_entropy_value = cross_entropy.item()
-            trackio.log(
-                {
-                    "train/loss": loss_value,
-                    "train/cross_entropy": cross_entropy_value,
-                    "train/ratio_loss": routing_loss.item(),
-                },
-                step=i,
-            )
-            
-            print(loss_value, cross_entropy_value, f"{i / L * 100}%")
-            
-        if cfg.checkpoint_path is not None:
-            checkpoint_path = Path(get_original_cwd()) / cfg.checkpoint_path
-            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {
-                    "model": model.state_dict(),
-                    "model_config": OmegaConf.to_container(cfg.model, resolve=True),
-                },
-                checkpoint_path,
-            )
-            print(f"Saved checkpoint to {checkpoint_path}")
+        times = []
+        for (start,end) in events:
+            times.append(start.elapsed_time(end))
 
-        for i, batch in enumerate(test_dataloader):
-            sequences = batch["sequence"]
-            encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
-            padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
-            chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
-            input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
-            logits, p, b = model(input_ids)
-            logits = logits[:, :-1, :].transpose(-2, -1)
-            target = input_ids[..., 1:]
-            cross_entropy = ce_loss(logits, target)
-            cross_entropy_value = cross_entropy.item()
-            trackio.log(
-                {
-                    "test/cross_entropy": cross_entropy_value,
-                },
-                step=i,
-            )
-            
+        mean_time_per_batch = torch.tensor(times).mean()
+        tokens_per_batch = torch.tensor(lengths).mean()
+        throughput = tokens_per_batch/mean_time_per_batch
+        peak_vram = torch.tensor(vram).max()
+        print(f"Tok/s: {(throughput*1000).round().item()}")
+        print(f"Peak VRAM: {(peak_vram / 1024**2).round().item()} MB")
+
+            # loss_value = batch_loss.item()
+            # cross_entropy_value = cross_entropy.item()
+            # trackio.log(
+            #     {
+            #         "train/loss": loss_value,
+            #         "train/cross_entropy": cross_entropy_value,
+            #         "train/ratio_loss": routing_loss.item(),
+            #     },
+            #     step=i,
+            # )
+
+            # print(loss_value, cross_entropy_value, f"{i / L * 100}%")
+
+        # if cfg.checkpoint_path is not None:
+        #     checkpoint_path = Path(get_original_cwd()) / cfg.checkpoint_path
+        #     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        #     torch.save(
+        #         {
+        #             "model": model.state_dict(),
+        #             "model_config": OmegaConf.to_container(cfg.model, resolve=True),
+        #         },
+        #         checkpoint_path,
+        #     )
+        #     print(f"Saved checkpoint to {checkpoint_path}")
+
+        # for i, batch in enumerate(test_dataloader):
+        #     sequences = batch["sequence"]
+        #     encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
+        #     padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
+        #     chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
+        #     input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+        #     logits, p, b = model(input_ids)
+        #     logits = logits[:, :-1, :].transpose(-2, -1)
+        #     target = input_ids[..., 1:]
+        #     cross_entropy = ce_loss(logits, target)
+        #     cross_entropy_value = cross_entropy.item()
+        #     trackio.log(
+        #         {
+        #             "test/cross_entropy": cross_entropy_value,
+        #         },
+        #         step=i,
+        #     )
+
 
     finally:
         trackio.finish()
