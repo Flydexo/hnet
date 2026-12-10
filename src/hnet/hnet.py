@@ -38,7 +38,7 @@ class Encoder(nn.Module):
             b = (p.float()) >= 0.5
         cu = b.reshape(-1)*torch.arange(1, B*T+1, device=x.device)
         idx = torch.cat((self.zero, cu.nonzero()), dim=0)
-        cu = cu[idx].reshape(-1)
+        cu = cu[idx].reshape(-1).to(torch.int32)
         x = x.reshape(-1, x.shape[-1])
         return x, p, b, cu
 

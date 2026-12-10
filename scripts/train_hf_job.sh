@@ -138,7 +138,7 @@ REMOTE
 
 git archive --format=tar.gz "$revision" -- \
     .python-version README.md pyproject.toml uv.lock \
-    src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/ema_kernels.py \
+    src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/hnet.py src/hnet/ema_kernels.py \
     src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
     > "$bundle_dir/source.tar.gz"
 
