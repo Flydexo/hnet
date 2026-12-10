@@ -147,7 +147,7 @@ class VariableLengthMultiHeadAttention(nn.Module):
 
         output = varlen_attn(q, k, v, cu, cu, self.context_len, self.context_len, window_size=(-1, 0))
 
-        return self.w(output)
+        return output
 
 class Transformer(nn.Module):
     def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False):
@@ -169,3 +169,13 @@ class Transformer(nn.Module):
 
     def forward(self, x, embed=True, cu=None):
         return self.compute_hidden_layer(x, embed, cu)@self.embedding.weight.T
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_hidden):
+        super().__init__()
+        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.v = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.w2 = nn.Linear(d_hidden, d_hidden, bias=False)
+
+    def forward(self,x):
+        return self.w2(nn.SiLU(self.w(x))*self.v(x))
