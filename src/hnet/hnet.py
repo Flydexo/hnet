@@ -11,8 +11,16 @@ class Encoder(nn.Module):
         self.d_hidden = d_hidden
         self.q = nn.Linear(d_hidden, d_hidden)
         self.k = nn.Linear(d_hidden, d_hidden)
-        self.one = torch.tensor([1]).unsqueeze(1)
-        self.zero = torch.tensor([0]).unsqueeze(1)
+        self.register_buffer(
+            "one",
+            torch.tensor([1]).unsqueeze(1),
+            persistent=False
+        )
+        self.register_buffer(
+            "zero",
+            torch.tensor([0]).unsqueeze(1),
+            persistent=False
+        )
 
     def forward(self, x):
         B, T, D = x.shape
@@ -28,7 +36,7 @@ class Encoder(nn.Module):
         )
         with torch.autocast("cuda", enabled=False):
             b = (p.float()) >= 0.5
-        cu = b.reshape(-1)*torch.arange(1, B*T+1)
+        cu = b.reshape(-1)*torch.arange(1, B*T+1, device=x.device)
         idx = torch.cat((self.zero, cu.nonzero()), dim=0)
         cu = cu[idx].reshape(-1)
         x = x.reshape(-1, x.shape[-1])

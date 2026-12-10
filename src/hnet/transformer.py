@@ -45,13 +45,37 @@ class MultiHeadAttention(nn.Module):
         super().__init__()
         self.n_heads = n_heads
         self.d_hidden = d_hidden
+        self.qkv = nn.Linear(d_hidden, 3*d_hidden, bias=False)
+        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.d_head = d_hidden // n_heads
+        self.context_len = context_len
+        self.scale = self.d_head ** -0.5
+
+        self.register_buffer(
+            "causal_mask",
+             torch.ones(context_len, context_len).tril(),
+            persistent=False
+        )
+
         assert d_hidden % n_heads == 0
+        assert self.d_head % 2 == 0
+
         self.mla = torch.nn.MultiheadAttention(d_hidden, n_heads, bias=False, batch_first=True)
 
+
     def forward(self, x, cu=None):
+        B, T, C = x.shape
+
+        assert T <= self.context_len
+
+        q,k,v = self.qkv(x).split(self.d_hidden, dim=-1)
+
+        attention_mask = self.causal_mask[:T,:T]
+
         output, _ = self.mla(
-            x, x, x, need_weights=False, is_causal=True
+            q, k, v, attn_mask=attention_mask, need_weights=False, is_causal=True
         )
+
         return output
 
 class NormedAttention(nn.Module):

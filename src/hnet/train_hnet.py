@@ -117,9 +117,10 @@ def main(cfg: DictConfig) -> None:
         ) as prof:
             with record_function("training_loop"):
                 for i, batch in enumerate(dataloader):
-                    start = torch.cuda.Event(enable_timing=True)
-                    end = torch.cuda.Event(enable_timing=True)
-                    start.record()
+                    if cfg.device == "cuda":
+                        start = torch.cuda.Event(enable_timing=True)
+                        end = torch.cuda.Event(enable_timing=True)
+                        start.record()
                     with record_function("loading & transforming batch"):
                         sequences = batch["sequence"]
                         encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
@@ -139,25 +140,27 @@ def main(cfg: DictConfig) -> None:
                     with record_function("optimizing"):
                         optimizer.step()
                         optimizer.zero_grad()
-                    end.record()
-                    events.append((start, end))
-                    lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
-                    vram.append(torch.cuda.max_memory_allocated())
+                    if cfg.device == "cuda":
+                        end.record()
+                        events.append((start, end))
+                        lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
+                        vram.append(torch.cuda.max_memory_allocated())
                     if cfg.profiling.enabled:
                         prof.step()
                     if i == limit:
                         break
-        torch.cuda.synchronize()
-        times = []
-        for (start,end) in events:
-            times.append(start.elapsed_time(end))
+        if cfg.device == "cuda":
+            torch.cuda.synchronize()
+            times = []
+            for (start,end) in events:
+                times.append(start.elapsed_time(end))
 
-        mean_time_per_batch = torch.tensor(times).mean()
-        tokens_per_batch = torch.tensor(lengths).mean()
-        throughput = tokens_per_batch/mean_time_per_batch
-        peak_vram = torch.tensor(vram).max()
-        print(f"Tok/s: {(throughput*1000).round().item()}")
-        print(f"Peak VRAM: {(peak_vram / 1024**2).round().item()} MB")
+            mean_time_per_batch = torch.tensor(times).mean()
+            tokens_per_batch = torch.tensor(lengths).mean()
+            throughput = tokens_per_batch/mean_time_per_batch
+            peak_vram = torch.tensor(vram).max()
+            print(f"Tok/s: {(throughput*1000).round().item()}")
+            print(f"Peak VRAM: {(peak_vram / 1024**2).round().item()} MB")
 
             # loss_value = batch_loss.item()
             # cross_entropy_value = cross_entropy.item()
