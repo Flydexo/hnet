@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader
 
 from hnet.ema_kernels import decoder_ema, ema_backend
 from hnet.transformer import Transformer
+from torch.profiler import profile, ProfilerActivity, record_function
 
 TOKENIZER = {"<pad>": 0, "A": 1, "T": 2, "C": 3, "G": 4, "N": 5}
 
@@ -163,36 +164,53 @@ def main(cfg: DictConfig) -> None:
     )
     try:
         # L = len(dataloader)
-        limit = 100
+        limit = 1000
         events = []
         lengths = []
         vram = []
-        for i, batch in enumerate(dataloader):
-            start = torch.cuda.Event(enable_timing=True)
-            end = torch.cuda.Event(enable_timing=True)
-            start.record()
-            sequences = batch["sequence"]
-            encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
-            padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
-            chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
-            input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
-            with torch.autocast("cuda", torch.bfloat16):
-                logits, p, b = model(input_ids)
-                logits = logits[:, :-1, :].transpose(-2, -1)
-                target = input_ids[..., 1:]
-                cross_entropy = ce_loss(logits, target)
-                routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
-                batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
-            batch_loss.backward()
-            optimizer.step()
-            optimizer.zero_grad()
-            end.record()
-            events.append((start, end))
-            lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
-            vram.append(torch.cuda.max_memory_allocated())
-            if i == limit:
-                break
+        schedule = torch.profiler.schedule(
+            wait=100,
+            warmup=100,
+            active=300
+        )
+        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True, profile_memory=True, schedule=schedule) as prof:
+            with record_function("training_loop"):
+                for i, batch in enumerate(dataloader):
+                    start = torch.cuda.Event(enable_timing=True)
+                    end = torch.cuda.Event(enable_timing=True)
+                    start.record()
+                    with record_function("loading & transforming batch"):
+                        sequences = batch["sequence"]
+                        encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
+                        padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
+                        chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
+                        input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+                    with torch.autocast("cuda", torch.bfloat16):
+                        with record_function("model forward"):
+                            logits, p, b = model(input_ids)
+                        logits = logits[:, :-1, :].transpose(-2, -1)
+                        target = input_ids[..., 1:]
+                        cross_entropy = ce_loss(logits, target)
+                        routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
+                        batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
+                    with record_function("backward"):
+                        batch_loss.backward()
+                    with record_function("optimizing"):
+                        optimizer.step()
+                        optimizer.zero_grad()
+                    end.record()
+                    events.append((start, end))
+                    lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
+                    vram.append(torch.cuda.max_memory_allocated())
+                    prof.step()
+                    if i == limit:
+                        break
+            trace_path = Path(get_original_cwd()) / cfg.trace_path
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            prof.export_chrome_trace(str(trace_path))
+            print(f"Saved trace to {trace_path}")
 
+        torch.cuda.synchronize()
         times = []
         for (start,end) in events:
             times.append(start.elapsed_time(end))
