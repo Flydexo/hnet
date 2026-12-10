@@ -130,7 +130,6 @@ def main(cfg: DictConfig) -> None:
     load_dotenv(Path(get_original_cwd()) / ".env")
     device = torch.device(cfg.device)
     context_len = cfg.model.context_len
-    model = HNet(**cfg.model).to(device)
     dataset = load_dataset(
         cfg.data.name, split=cfg.data.split, token=os.getenv("HF_TOKEN") or None
     )
@@ -146,6 +145,7 @@ def main(cfg: DictConfig) -> None:
         test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
     )
 
+    model = HNet(**cfg.model).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr)
     ce_loss = nn.CrossEntropyLoss()
     total_params = sum(p.numel() for p in model.parameters())
@@ -168,12 +168,26 @@ def main(cfg: DictConfig) -> None:
         events = []
         lengths = []
         vram = []
+
+        def save_trace(prof):
+            trace_path = Path(get_original_cwd()) / cfg.trace_path
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            prof.export_chrome_trace(str(trace_path))
+            print(f"Saved trace to {trace_path}")
+
         schedule = torch.profiler.schedule(
             wait=100,
-            warmup=100,
-            active=300
+            warmup=3,
+            active=2,
+            repeat=1,
         )
-        with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True, profile_memory=True, schedule=schedule) as prof:
+        with profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            record_shapes=True,
+            profile_memory=True,
+            schedule=schedule,
+            on_trace_ready=save_trace,
+        ) as prof:
             with record_function("training_loop"):
                 for i, batch in enumerate(dataloader):
                     start = torch.cuda.Event(enable_timing=True)
@@ -205,11 +219,6 @@ def main(cfg: DictConfig) -> None:
                     prof.step()
                     if i == limit:
                         break
-            trace_path = Path(get_original_cwd()) / cfg.trace_path
-            trace_path.parent.mkdir(parents=True, exist_ok=True)
-            prof.export_chrome_trace(str(trace_path))
-            print(f"Saved trace to {trace_path}")
-
         torch.cuda.synchronize()
         times = []
         for (start,end) in events:
