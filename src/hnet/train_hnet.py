@@ -18,7 +18,7 @@ from hnet.ema_kernels import decoder_ema, ema_backend
 from hnet.transformer import Transformer
 from torch.profiler import profile, ProfilerActivity, record_function
 from contextlib import contextmanager
-from hnet import HNet
+from hnet.hnet import HNet
 
 @contextmanager
 def maybe_profile(activities, record_shapes,

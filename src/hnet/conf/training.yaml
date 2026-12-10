@@ -1,4 +1,4 @@
-device: mps 
+device: mps
 
 optimizer:
   lr: 0.001
@@ -12,3 +12,6 @@ data:
 
 trackio:
   project: hnet
+
+profiling:
+  enabled: false
