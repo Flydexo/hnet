@@ -7,7 +7,8 @@ Usage: scripts/train_hf_job.sh [--dry-run] <namespace>/<bucket> [--] [Hydra over
 
 Launch H-Net training on Hugging Face Jobs from the current Git commit.
 The bucket must exist and be writable. The script uploads the source snapshot
-and writes the run's checkpoint and local Trackio logs under hnet-runs/.
+and sets the output paths for the run's checkpoint, profiler trace, and local
+Trackio logs under hnet-runs/.
 Example: scripts/train_hf_job.sh org/bucket -- optimizer.lr=0.0003 model.n_layers=4
 
 HNET_JOB_FLAVOR        GPU flavor (default: a10g-small)
@@ -130,7 +131,8 @@ torch.testing.assert_close(p.grad, torch.zeros_like(p))
 print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA")
 '
 uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" \
-    device=cuda "checkpoint_path=$artifact_dir/model.pt" "$@"
+    device=cuda "checkpoint_path=$artifact_dir/model.pt" \
+    "++trace_path=$artifact_dir/trace.json" "$@"
 REMOTE
 )
 
