@@ -90,7 +90,7 @@ curl --fail --silent --show-error --location \
     "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-$(uname -m)-unknown-linux-gnu.tar.gz" | \
     tar -xz --strip-components=1 -C /usr/local/bin --wildcards "*/uv"
 uv sync --locked --no-dev
-bash scripts/install_flash_sigmoid.sh
+bash scripts/install_flash_sigmoid.sh /hnet-bucket/hnet-cache/flash-sigmoid
 uv run --no-sync python -c '
 import os
 from urllib.parse import urljoin

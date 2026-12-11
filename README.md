@@ -35,9 +35,11 @@ Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
   'data.split="train[:100]"' trackio.run_name=hnet-a10g-test
 ```
 
-The launcher uses the current Git commit and installs the dependencies from
-`uv.lock`, builds FlashSigmoid with CUDA 13.2, and checks H-Net's CUDA forward
-and backward passes before training. It defaults to `a10g-small` (one NVIDIA
+The launcher packages the current Git commit, installs dependencies from
+`uv.lock`, and checks H-Net's CUDA forward and backward passes before training.
+It reuses a compatible FlashSigmoid wheel under `hnet-cache/flash-sigmoid/`
+in the same bucket. On a cache miss, it builds the wheel with CUDA 13.2 and
+saves it for later jobs. It defaults to `a10g-small` (one NVIDIA
 A10G) with a 60-minute timeout to cover the source build and training. Override
 these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
 Hydra overrides after the bucket name or the optional `--` separator.
