@@ -36,11 +36,16 @@ class Encoder(nn.Module):
         )
         with torch.autocast("cuda", enabled=False):
             b = (p.float()) >= 0.5
-        cu = b.reshape(-1)*torch.arange(1, B*T+1, device=x.device)
-        idx = torch.cat((self.zero, cu.nonzero()), dim=0)
-        cu = cu[idx].reshape(-1).to(torch.int32)
-        x = x.reshape(-1, x.shape[-1])
-        return x, p, b, cu
+        # cu = b.reshape(-1)*torch.arange(1, B*T+1, device=x.device)
+        # idx = torch.cat((self.zero, cu.nonzero()), dim=0)
+        # cu = cu[idx].reshape(-1).to(torch.int32)
+        # x = x.reshape(-1, x.shape[-1])
+        # return x, p, b, cu
+
+        lengths = b.sum(dim=1, dtype=torch.int32)          # (32,)
+        ends = lengths.cumsum(dim=0, dtype=torch.int32)
+        cu = torch.cat((ends.new_zeros(1), ends))          # (33,), starts at 0, ends at 9200
+        return x[b], p, b, cu
 
 
 class Decoder(nn.Module):
@@ -52,22 +57,33 @@ class Decoder(nn.Module):
     def forward(self, z, p, b, x, cu):
 
         ############
-        lengths = cu[1:] - cu[:-1]
-        #width = int(lengths.max().item())
-        width = self.context_len
+        # lengths = cu[1:] - cu[:-1]
+        # #width = int(lengths.max().item())
+        # width = self.context_len
 
-        t = torch.arange(width, device=z.device)
-        valid = t[None, :] < lengths[:, None]
-        rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
+        # t = torch.arange(width, device=z.device)
+        # valid = t[None, :] < lengths[:, None]
+        # rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
 
-        z_dense = z[rows].masked_fill(~valid[..., None], 0)
-        #p_dense = p[rows].masked_fill(~valid, 0)
-        p_dense = p
-        smooth_z = decoder_ema(z_dense, p_dense)
+        # z_dense = z[rows].masked_fill(~valid[..., None], 0)
+        # #p_dense = p[rows].masked_fill(~valid, 0)
+        # p_dense = p
+        # smooth_z = decoder_ema(z_dense, p_dense)
 
         ############
 
+
         #smooth_z = decoder_ema(z, p[:, :z.shape[1]])
+        #
+        lengths = cu[1:] - cu[:-1]                     # (B,)
+        t = torch.arange(self.context_len, device=z.device)
+        valid = t[None, :] < lengths[:, None]          # (B, context_len)
+        rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
+
+        z_dense = z[rows].masked_fill(~valid[..., None], 0)
+        p_dense = p[b][rows].masked_fill(~valid, 0)
+        smooth_z = decoder_ema(z_dense, p_dense)
+
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
         b = b.long()
