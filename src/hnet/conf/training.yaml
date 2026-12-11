@@ -15,3 +15,9 @@ trackio:
 
 profiling:
   enabled: false
+
+compilation:
+  mode: "max-autotune"
+  backend: "cudagraphs"
+  fullgraph: true
+  dynamic: true

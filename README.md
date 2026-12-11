@@ -75,9 +75,9 @@ See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-
     - [x] mixed precision
     - [ ] torch.compile max-autotune
     - [ ] fused kernels/graphs
-- [ ] to fix
-  - [ ] fix VLA (RoPE, EMA)
-- [ ] QK-Norm, GQA, sliding-window attention
+- [x] to fix
+  - [x] fix VLA (RoPE, EMA)
+- [x] sliding-window attention
 - [ ] ablations + scaling laws
 - [ ] use scratch for dataset
 - [ ] full DNA run
@@ -93,4 +93,10 @@ Baseline:
 ```
 Tok/s: 125,145
 Peak VRAM: 365.0 MB
+```
+
+VLA kernel:
+```
+Tok/s: 388,585
+Peak VRAM: 805 MB
 ```

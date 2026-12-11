@@ -72,6 +72,13 @@ def main(cfg: DictConfig) -> None:
     )
 
     model = HNet(**cfg.model).to(device)
+    model = torch.compile(
+        model,
+        fullgraph=cfg.compilation.fullgraph,
+        dynamic=cfg.compilation.dynamic,
+        backend=cfg.compilation.backend,
+        mode=cfg.compilation.mode
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr)
     ce_loss = nn.CrossEntropyLoss()
     total_params = sum(p.numel() for p in model.parameters())
