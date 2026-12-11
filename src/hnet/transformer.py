@@ -170,9 +170,10 @@ class Transformer(nn.Module):
 class SwiGLU(nn.Module):
     def __init__(self, d_hidden):
         super().__init__()
+        self.silu = nn.SiLU()
         self.w = nn.Linear(d_hidden, d_hidden, bias=False)
         self.v = nn.Linear(d_hidden, d_hidden, bias=False)
         self.w2 = nn.Linear(d_hidden, d_hidden, bias=False)
 
     def forward(self,x):
-        return self.w2(nn.SiLU(self.w(x))*self.v(x))
+        return self.w2(self.silu(self.w(x))*self.v(x))

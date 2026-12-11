@@ -48,11 +48,25 @@ class Decoder(nn.Module):
         super().__init__()
         self.linear = nn.Linear(d_hidden, d_hidden)
 
-    def forward(self, z, p, b, x):
-        smooth_z = decoder_ema(z, p[:, :z.shape[1]])
+    def forward(self, z, p, b, x, cu):
+
+        ############
+        lengths = cu[1:] - cu[:-1]
+        width = int(lengths.max().item())
+
+        t = torch.arange(width, device=z.device)
+        valid = t[None, :] < lengths[:, None]
+        rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
+
+        z_dense = z[rows].masked_fill(~valid[..., None], 0)
+        p_dense = p[rows].masked_fill(~valid, 0)
+        smooth_z = decoder_ema(z_dense, p_dense)
+
+        ############
+
+        #smooth_z = decoder_ema(z, p[:, :z.shape[1]])
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
-
         b = b.long()
         chunk_indices = b.cumsum(dim=1) - 1
         batch_indices = torch.arange(smooth_z.shape[0], device=smooth_z.device).unsqueeze(1)
@@ -107,6 +121,6 @@ class HNet(nn.Module):
         encoded, p, b, cu = self.encoder(x)
         encoded = self.increase_dim(encoded)
         encoded_logits = self.transformer.compute_hidden_layer(encoded, cu=cu, embed=False)
-        z = self.decoder(self.decrease_dim(encoded_logits), p, b, x)
+        z = self.decoder(self.decrease_dim(encoded_logits), p, b, x, cu)
         logits = self.sequence_model(z, embed=False)
         return logits, p, b.to(torch.int64)
