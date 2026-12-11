@@ -9,8 +9,8 @@ class Encoder(nn.Module):
     def __init__(self, d_hidden):
         super().__init__()
         self.d_hidden = d_hidden
-        self.q = nn.Linear(d_hidden, d_hidden)
-        self.k = nn.Linear(d_hidden, d_hidden)
+        self.q = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.k = nn.Linear(d_hidden, d_hidden, bias=False)
         self.register_buffer(
             "one",
             torch.tensor([1]).unsqueeze(1),
@@ -52,7 +52,7 @@ class Decoder(nn.Module):
     def __init__(self, d_hidden, context_len):
         super().__init__()
         self.context_len = context_len
-        self.linear = nn.Linear(d_hidden, d_hidden)
+        self.linear = nn.Linear(d_hidden, d_hidden, bias=False)
 
     def forward(self, z, p, b, x, cu):
 
