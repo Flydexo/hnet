@@ -48,6 +48,12 @@ detached and prints the job ID and the command for downloading its outputs. The 
 Trackio logs. Follow live output with `hf jobs logs --follow JOB_ID`. Set
 `HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
 
+Populate the wheel cache before launching a GPU job with
+`./scripts/train_hf_job.sh --build-wheel YOUR_NAMESPACE/hnet-runs`. This uses a
+CPU-only `cpu-xl` job with eight parallel compiler processes and a two-hour
+timeout. Override these with `HNET_BUILD_JOB_FLAVOR`, `HNET_BUILD_MAX_JOBS`,
+and `HNET_JOB_TIMEOUT`. Use the same bucket for the GPU run.
+
 On a Linux machine with a matching NVIDIA CUDA toolkit and C++ compiler, run
 `uv sync --locked` followed by `scripts/install_flash_sigmoid.sh` to install the
 same extension into the local project environment.

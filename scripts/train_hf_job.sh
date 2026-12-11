@@ -4,15 +4,19 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 Usage: scripts/train_hf_job.sh [--dry-run] <namespace>/<bucket> [--] [Hydra overrides ...]
+       scripts/train_hf_job.sh [--dry-run] --build-wheel <namespace>/<bucket>
 
 Launch H-Net training on Hugging Face Jobs from the current Git commit.
+Pass --build-wheel to populate the bucket's FlashSigmoid cache on a CPU-only job.
 The bucket must exist and be writable. The script uploads the source snapshot
 and sets the output paths for the run's checkpoint, profiler trace, and local
 Trackio logs under hnet-runs/.
 Example: scripts/train_hf_job.sh org/bucket -- optimizer.lr=0.0003 model.n_layers=4
 
 HNET_JOB_FLAVOR        GPU flavor (default: a10g-small)
-HNET_JOB_TIMEOUT       Maximum job duration including the CUDA build (default: 60m)
+HNET_JOB_TIMEOUT       Maximum job duration (default: 60m training, 2h wheel build)
+HNET_BUILD_JOB_FLAVOR  CPU flavor for --build-wheel (default: cpu-xl)
+HNET_BUILD_MAX_JOBS    Parallel compiler processes for --build-wheel (default: 8)
 HNET_JOB_NAMESPACE     Optional Hugging Face organization billed for the job
 HNET_JOB_SECRETS_FILE  Dotenv file forwarded as encrypted Job secrets (default: .env)
 HELP
@@ -24,6 +28,11 @@ esac
 dry_run=false
 if [[ "${1:-}" == --dry-run ]]; then
     dry_run=true
+    shift
+fi
+mode=train
+if [[ "${1:-}" == --build-wheel ]]; then
+    mode=build-wheel
     shift
 fi
 if [[ ! "${1:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
@@ -38,8 +47,17 @@ fi
 
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
-flavor=${HNET_JOB_FLAVOR:-a10g-small}
-timeout=${HNET_JOB_TIMEOUT:-60m}
+if [[ "$mode" == build-wheel ]]; then
+    if [[ $# -ne 0 ]]; then
+        usage >&2
+        exit 2
+    fi
+    flavor=${HNET_BUILD_JOB_FLAVOR:-cpu-xl}
+    timeout=${HNET_JOB_TIMEOUT:-2h}
+else
+    flavor=${HNET_JOB_FLAVOR:-a10g-small}
+    timeout=${HNET_JOB_TIMEOUT:-60m}
+fi
 bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/hnet-job.XXXXXXXX")
 trap 'rm -rf -- "$bundle_dir"' EXIT
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:8}-${bundle_dir##*.}"
@@ -48,49 +66,60 @@ bucket_uri="hf://buckets/$bucket"
 
 job_options=(
     --flavor "$flavor" --timeout "$timeout" --detach
-    --label "revision=$revision"
+    --label "revision=$revision" --label "mode=$mode"
     --volume "$bucket_uri:/hnet-bucket"
 )
 if [[ -n "${HNET_JOB_NAMESPACE:-}" ]]; then
     job_options+=(--namespace "$HNET_JOB_NAMESPACE")
 fi
-secrets_file=${HNET_JOB_SECRETS_FILE:-.env}
-if [[ -r "$secrets_file" ]]; then
-    job_options+=(--secrets-file "$secrets_file")
-elif [[ -n "${HNET_JOB_SECRETS_FILE:-}" || -e "$secrets_file" ]]; then
-    printf 'Cannot read secrets file %s\n' "$secrets_file" >&2
-    exit 2
-fi
-for secret in HF_TOKEN TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN; do
-    if [[ -n "${!secret:-}" ]] && {
-        [[ ! -r "$secrets_file" ]] ||
-        ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?${secret}[[:space:]]*=" "$secrets_file"
-    }; then
-        job_options+=(--secrets "$secret")
+if [[ "$mode" == build-wheel ]]; then
+    job_options+=(--env "MAX_JOBS=${HNET_BUILD_MAX_JOBS:-8}")
+else
+    secrets_file=${HNET_JOB_SECRETS_FILE:-.env}
+    if [[ -r "$secrets_file" ]]; then
+        job_options+=(--secrets-file "$secrets_file")
+    elif [[ -n "${HNET_JOB_SECRETS_FILE:-}" || -e "$secrets_file" ]]; then
+        printf 'Cannot read secrets file %s\n' "$secrets_file" >&2
+        exit 2
     fi
-done
+    for secret in HF_TOKEN TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN; do
+        if [[ -n "${!secret:-}" ]] && {
+            [[ ! -r "$secrets_file" ]] ||
+            ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?${secret}[[:space:]]*=" "$secrets_file"
+        }; then
+            job_options+=(--secrets "$secret")
+        fi
+    done
+fi
 
 run_command=$(cat <<'REMOTE'
 set -euo pipefail
 artifact_dir="/hnet-bucket/$1"
 run_id=$2
-shift 2
+mode=$3
+shift 3
 
 cd "$(mktemp -d)"
 tar -xzf "$artifact_dir/source.tar.gz"
-export TRACKIO_DIR="$PWD/trackio"
 export PYTHONUNBUFFERED=1
-mkdir -p "$TRACKIO_DIR"
-trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
-
-nvidia-smi
+if [[ "$mode" == train ]]; then
+    nvidia-smi
+fi
 apt-get update -qq
 apt-get install -y --no-install-recommends build-essential ca-certificates curl git
 curl --fail --silent --show-error --location \
     "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-$(uname -m)-unknown-linux-gnu.tar.gz" | \
     tar -xz --strip-components=1 -C /usr/local/bin --wildcards "*/uv"
 uv sync --locked --no-dev
-bash scripts/install_flash_sigmoid.sh /hnet-bucket/hnet-cache/flash-sigmoid
+cache_root=/hnet-bucket/hnet-cache/flash-sigmoid
+if [[ "$mode" == build-wheel ]]; then
+    HNET_REQUIRE_WHEEL_CACHE=1 bash scripts/install_flash_sigmoid.sh "$cache_root"
+    exit 0
+fi
+export TRACKIO_DIR="$PWD/trackio"
+mkdir -p "$TRACKIO_DIR"
+trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
+bash scripts/install_flash_sigmoid.sh "$cache_root"
 uv run --no-sync python -c '
 import os
 from urllib.parse import urljoin
@@ -161,12 +190,16 @@ git archive --format=tar.gz "$revision" -- \
 image=docker.io/nvidia/cuda:13.2.0-devel-ubuntu24.04
 if "$dry_run"; then
     printf 'Source commit %s\nArtifacts %s/%s\n' "$revision" "$bucket_uri" "$run_path"
-    printf ' %q' hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$@"
+    printf ' %q' hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$mode" "$@"
     printf '\n'
     exit 0
 fi
 
 hf buckets cp "$bundle_dir/source.tar.gz" "$bucket_uri/$run_path/source.tar.gz"
-printf 'Artifacts will be available at %s/%s\n' "$bucket_uri" "$run_path"
-printf 'Download command: hf buckets sync %q %q\n' "$bucket_uri/$run_path" "./outputs/$run_id"
-hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$@"
+if [[ "$mode" == build-wheel ]]; then
+    printf 'Wheel cache: %s/hnet-cache/flash-sigmoid\n' "$bucket_uri"
+else
+    printf 'Artifacts will be available at %s/%s\n' "$bucket_uri" "$run_path"
+    printf 'Download command: hf buckets sync %q %q\n' "$bucket_uri/$run_path" "./outputs/$run_id"
+fi
+hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$mode" "$@"

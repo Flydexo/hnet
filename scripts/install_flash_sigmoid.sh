@@ -67,7 +67,7 @@ sed -i -e 's/-std=c++17/-std=c++20/g' \
     -e '/^[[:space:]]*"bdist_wheel": CachedWheelsCommand,$/d' \
     "$build_dir/flash_sigmoid/setup.py"
 FLASH_ATTENTION_SKIP_CUDA_BUILD=FALSE FLASH_ATTENTION_FORCE_CXX11_ABI=FALSE \
-    uv build --wheel --python "$python" --no-build-isolation \
+    TORCH_CUDA_ARCH_LIST="8.0;9.0" uv build --wheel --python "$python" --no-build-isolation \
     --out-dir "$build_dir/wheels" "$build_dir/flash_sigmoid"
 wheel=("$build_dir"/wheels/flash_sigmoid-*.whl)
 install_wheel "${wheel[0]}"
@@ -83,6 +83,9 @@ if [[ -n "$cache_dir" ]]; then
         mv -fT -- "$staged_wheel" "$cached_wheel"; then
         printf 'Cached FlashSigmoid wheel: %s\n' "$cached_wheel"
     else
-        printf 'Could not publish the FlashSigmoid wheel to %s. Training can continue.\n' "$cache_dir" >&2
+        printf 'Could not publish the FlashSigmoid wheel to %s.\n' "$cache_dir" >&2
+        if [[ "${HNET_REQUIRE_WHEEL_CACHE:-0}" == 1 ]]; then
+            exit 1
+        fi
     fi
 fi
