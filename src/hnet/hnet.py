@@ -44,22 +44,25 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    def __init__(self, d_hidden):
+    def __init__(self, d_hidden, context_len):
         super().__init__()
+        self.context_len = context_len
         self.linear = nn.Linear(d_hidden, d_hidden)
 
     def forward(self, z, p, b, x, cu):
 
         ############
         lengths = cu[1:] - cu[:-1]
-        width = int(lengths.max().item())
+        #width = int(lengths.max().item())
+        width = self.context_len
 
         t = torch.arange(width, device=z.device)
         valid = t[None, :] < lengths[:, None]
         rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
 
         z_dense = z[rows].masked_fill(~valid[..., None], 0)
-        p_dense = p[rows].masked_fill(~valid, 0)
+        #p_dense = p[rows].masked_fill(~valid, 0)
+        p_dense = p
         smooth_z = decoder_ema(z_dense, p_dense)
 
         ############
@@ -114,7 +117,7 @@ class HNet(nn.Module):
             n_heads=n_heads, context_len=context_len, varlen=True
         )
         self.decrease_dim = DimDecreaser(d_hidden, ed_hidden)
-        self.decoder = Decoder(ed_hidden)
+        self.decoder = Decoder(ed_hidden, context_len)
 
     def forward(self, input_bytes):
         x = self.sequence_model.compute_hidden_layer(input_bytes)
