@@ -84,6 +84,7 @@ def main(cfg: DictConfig) -> None:
         config={
             **OmegaConf.to_container(cfg, resolve=True),
             "ema_backend": ema_backend(device),
+            "sequence_attention_backend": "flash_sigmoid" if device.type == "cuda" else "torch",
             "total_params": total_params,
             "trainable_params": trainable_params,
         },
@@ -159,8 +160,17 @@ def main(cfg: DictConfig) -> None:
             tokens_per_batch = torch.tensor(lengths).mean()
             throughput = tokens_per_batch/mean_time_per_batch
             peak_vram = torch.tensor(vram).max()
-            print(f"Tok/s: {(throughput*1000).round().item()}")
-            print(f"Peak VRAM: {(peak_vram / 1024**2).round().item()} MB")
+            tokens_per_second = (throughput * 1000).item()
+            peak_vram_mb = (peak_vram / 1024**2).item()
+            print(f"Tok/s: {tokens_per_second:.0f}")
+            print(f"Peak VRAM: {peak_vram_mb:.0f} MB")
+            trackio.log({
+                "train/tokens_per_second": tokens_per_second,
+                "train/peak_vram_mb": peak_vram_mb,
+                "train/loss": batch_loss.item(),
+                "train/cross_entropy": cross_entropy.item(),
+                "train/ratio_loss": routing_loss.item(),
+            }, step=i)
 
             # loss_value = batch_loss.item()
             # cross_entropy_value = cross_entropy.item()

@@ -12,7 +12,7 @@ Trackio logs under hnet-runs/.
 Example: scripts/train_hf_job.sh org/bucket -- optimizer.lr=0.0003 model.n_layers=4
 
 HNET_JOB_FLAVOR        GPU flavor (default: a10g-small)
-HNET_JOB_TIMEOUT       Maximum job duration (default: 10m)
+HNET_JOB_TIMEOUT       Maximum job duration including the CUDA build (default: 60m)
 HNET_JOB_NAMESPACE     Optional Hugging Face organization billed for the job
 HNET_JOB_SECRETS_FILE  Dotenv file forwarded as encrypted Job secrets (default: .env)
 HELP
@@ -39,7 +39,7 @@ fi
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
 flavor=${HNET_JOB_FLAVOR:-a10g-small}
-timeout=${HNET_JOB_TIMEOUT:-10m}
+timeout=${HNET_JOB_TIMEOUT:-60m}
 bundle_dir=$(mktemp -d "${TMPDIR:-/tmp}/hnet-job.XXXXXXXX")
 trap 'rm -rf -- "$bundle_dir"' EXIT
 run_id="$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:8}-${bundle_dir##*.}"
@@ -84,7 +84,13 @@ mkdir -p "$TRACKIO_DIR"
 trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
 
 nvidia-smi
+apt-get update -qq
+apt-get install -y --no-install-recommends build-essential ca-certificates curl git
+curl --fail --silent --show-error --location \
+    "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-$(uname -m)-unknown-linux-gnu.tar.gz" | \
+    tar -xz --strip-components=1 -C /usr/local/bin --wildcards "*/uv"
 uv sync --locked --no-dev
+bash scripts/install_flash_sigmoid.sh
 uv run --no-sync python -c '
 import os
 from urllib.parse import urljoin
@@ -92,6 +98,7 @@ from urllib.parse import urljoin
 import httpx2
 import torch
 from hnet.ema_kernels import decoder_ema, ema_backend
+from hnet.hnet import HNet
 from trackio.utils import parse_trackio_server_url
 
 server_url = os.getenv("TRACKIO_SERVER_URL")
@@ -128,7 +135,16 @@ h = decoder_ema(z, p)
 h.sum().backward()
 torch.testing.assert_close(h, torch.ones_like(h))
 torch.testing.assert_close(p.grad, torch.zeros_like(p))
-print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA")
+model = HNet(dict_size=6, context_len=32, ed_hidden=64, en_layers=1, en_heads=4,
+             d_hidden=128, n_layers=1, n_heads=8, window_size=16).to(device)
+tokens = torch.randint(0, 6, (2, 32), device=device)
+with torch.autocast("cuda", dtype=torch.bfloat16):
+    logits, _, _ = model(tokens)
+loss = logits.float().square().mean()
+loss.backward()
+if not torch.isfinite(loss) or not torch.isfinite(model.sequence_model.layers[0].layers[0].mla.qkv.weight.grad).all():
+    raise SystemExit("H-Net CUDA smoke test produced nonfinite values.")
+print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA | FlashSigmoid")
 '
 uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" \
     device=cuda "checkpoint_path=$artifact_dir/model.pt" \
@@ -137,12 +153,12 @@ REMOTE
 )
 
 git archive --format=tar.gz "$revision" -- \
-    .python-version README.md pyproject.toml uv.lock \
+    .python-version README.md pyproject.toml uv.lock scripts/install_flash_sigmoid.sh \
     src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/hnet.py src/hnet/ema_kernels.py \
     src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
     > "$bundle_dir/source.tar.gz"
 
-image=ghcr.io/astral-sh/uv:0.13.13-python3.13-trixie
+image=docker.io/nvidia/cuda:13.2.0-devel-ubuntu24.04
 if "$dry_run"; then
     printf 'Source commit %s\nArtifacts %s/%s\n' "$revision" "$bucket_uri" "$run_path"
     printf ' %q' hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$@"

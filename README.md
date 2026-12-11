@@ -18,8 +18,8 @@ and one pass over the training split. Set `device=cpu` or `device=cuda` to use
 another device. The notebook's batching expects fixed-length sequences whose
 length is divisible by `model.context_len`.
 
-Trackio records the resolved configuration, parameter counts, and per-step
-training loss. H-Net also records cross-entropy and ratio loss separately.
+Trackio records the resolved configuration and parameter counts. H-Net's CUDA
+run also records throughput, peak VRAM, and the final batch's loss components.
 
 
 ## Hugging Face Jobs
@@ -36,13 +36,19 @@ Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
 ```
 
 The launcher uses the current Git commit and installs the dependencies from
-`uv.lock`. It defaults to `a10g-small` (one NVIDIA A10G) with a 10-minute
-timeout. Override these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
+`uv.lock`, builds FlashSigmoid with CUDA 13.2, and checks H-Net's CUDA forward
+and backward passes before training. It defaults to `a10g-small` (one NVIDIA
+A10G) with a 60-minute timeout to cover the source build and training. Override
+these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
 Hydra overrides after the bucket name or the optional `--` separator.
 They take precedence over the launcher's training defaults. The job starts
 detached and prints the job ID and the command for downloading its outputs. The bucket stores `model.pt` and any local
 Trackio logs. Follow live output with `hf jobs logs --follow JOB_ID`. Set
 `HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
+
+On a Linux machine with a matching NVIDIA CUDA toolkit and C++ compiler, run
+`uv sync --locked` followed by `scripts/install_flash_sigmoid.sh` to install the
+same extension into the local project environment.
 
 The launcher sends the repository's `.env` as encrypted job secrets and uses its
 `TRACKIO_SERVER_URL` to send metrics to Trackio. Set `TRACKIO_WRITE_TOKEN` there

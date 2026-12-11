@@ -41,54 +41,64 @@ class RoPE(nn.Module):
         return torch.stack((re, ro), dim=-1).flatten(start_dim=-2, end_dim=-1)
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len):
+    def __init__(self, d_hidden, n_heads, context_len, window_size=128):
         super().__init__()
         self.n_heads = n_heads
-        self.d_hidden = d_hidden
-        self.qkv = nn.Linear(d_hidden, 3*d_hidden, bias=False)
-        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
         self.d_head = d_hidden // n_heads
         self.context_len = context_len
+        self.window_size = window_size
+        self.qkv = nn.Linear(d_hidden, 3 * d_hidden, bias=False)
+        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
         self.scale = self.d_head ** -0.5
         self.rope = RoPE(d_hidden, context_len)
 
-        self.register_buffer(
-            "causal_mask",
-             torch.ones(context_len, context_len).tril(),
-            persistent=False
-        )
-
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
+        if window_size < 1:
+            raise ValueError("window_size must be positive")
 
-        self.mla = torch.nn.MultiheadAttention(d_hidden, n_heads, bias=False, batch_first=True)
-
-
-    def forward(self, x, cu=None):
-        x = self.rope(x)
-
-        B, T, C = x.shape
-
-        assert T <= self.context_len
-
-        q,k,v = self.qkv(x).split(self.d_hidden, dim=-1)
-
-        attention_mask = self.causal_mask[:T,:T]
-
-        output, _ = self.mla(
-            q, k, v, attn_mask=attention_mask, need_weights=False, is_causal=True
+        slopes = 2.0 ** (-torch.arange(1, n_heads // 2 + 1, dtype=torch.float32))
+        self.register_buffer(
+            "slopes", torch.cat([slopes, slopes.new_zeros(n_heads % 2), -slopes])
         )
 
-        return output
+    def forward(self, x, cu=None):
+        batch, length, channels = x.shape
+        assert length <= self.context_len
+        q, k, v = self.qkv(self.rope(x)).reshape(
+            batch, length, 3, self.n_heads, self.d_head
+        ).unbind(dim=2)
+        slopes = self.slopes.float()
+
+        if x.is_cuda:
+            from flash_sigmoid import flash_attn_func
+
+            # FlashSigmoid requires fp16 or bf16, including when evaluating without autocast.
+            if q.dtype == torch.float32:
+                q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
+            output = flash_attn_func(
+                q, k, v, causal=True, window_size=(self.window_size - 1, 0),
+                alibi_slopes=slopes,
+            ).to(x.dtype)
+        else:
+            positions = torch.arange(length, device=x.device)
+            distance = positions[:, None] - positions
+            allowed = (distance >= 0) & (distance < self.window_size)
+            scores = (q.transpose(1, 2) @ k.permute(0, 2, 3, 1)) * self.scale
+            scores = scores - slopes[:, None, None] * distance
+            weights = scores.sigmoid().masked_fill(~allowed, 0).to(v.dtype)
+            output = (weights @ v.transpose(1, 2)).transpose(1, 2)
+
+        return output.reshape(batch, length, channels)
 
 class NormedAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, varlen=False):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128):
         super().__init__()
         self.norm = nn.RMSNorm(d_hidden)
         if varlen:
             self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len)
         else:
-            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len)
+            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size)
 
     def forward(self, x, cu=None):
         normed = self.norm(x)
@@ -104,10 +114,10 @@ class NormedFFN(nn.Module):
         return self.ffn(self.norm(x))
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, varlen=False):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128):
         super().__init__()
         self.layers = nn.ModuleList([
-            NormedAttention(d_hidden, n_heads, context_len, varlen),
+            NormedAttention(d_hidden, n_heads, context_len, varlen, window_size),
             NormedFFN(d_hidden)
         ])
 
@@ -151,10 +161,13 @@ class VariableLengthMultiHeadAttention(nn.Module):
         return output.reshape(C, D)
 
 class Transformer(nn.Module):
-    def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False):
+    def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False, window_size=128):
         super().__init__()
         self.embedding = nn.Embedding(dict_size, d_hidden)
-        self.layers = nn.ModuleList([TransformerBlock(d_hidden, n_heads, context_len, varlen)  for _ in range(n_layers)])
+        self.layers = nn.ModuleList(
+            TransformerBlock(d_hidden, n_heads, context_len, varlen, window_size)
+            for _ in range(n_layers)
+        )
         self.norm = nn.RMSNorm(d_hidden)
         self.varlen = varlen
 

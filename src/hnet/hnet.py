@@ -119,12 +119,13 @@ class DimDecreaser(nn.Module):
 
 class HNet(nn.Module):
     def __init__(
-        self, dict_size, context_len, ed_hidden, en_layers, en_heads, d_hidden, n_layers, n_heads
+        self, dict_size, context_len, ed_hidden, en_layers, en_heads, d_hidden, n_layers, n_heads,
+        window_size=128,
     ):
         super().__init__()
         self.sequence_model = Transformer(
             dict_size=dict_size, d_hidden=ed_hidden, n_layers=en_layers,
-            n_heads=en_heads, context_len=context_len,
+            n_heads=en_heads, context_len=context_len, window_size=window_size,
         )
         self.encoder = Encoder(ed_hidden)
         self.increase_dim = DimIncreaser(ed_hidden, d_hidden)
