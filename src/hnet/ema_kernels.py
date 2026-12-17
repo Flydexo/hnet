@@ -1,4 +1,4 @@
-"""Hierarchical EMA scan for the H-Net decoder."""
+"""Segmented EMA over packed H-Net decoder states."""
 
 from importlib.util import find_spec
 
@@ -16,22 +16,42 @@ def ema_backend(device: torch.device) -> str:
     return "triton" if device.type == "cuda" and triton is not None else "pytorch"
 
 
-def decoder_ema(z: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
-    """Smooth [batch, chunks, hidden] states with one gate per chunk.
+def decoder_ema(z: torch.Tensor, p: torch.Tensor, cu: torch.Tensor) -> torch.Tensor:
+    """Smooth packed states [C, D] using gates [C] and cumulative offsets [B+1].
 
-    The first state is z[:, 0], independent of the first gate.
+    cu must be nondecreasing from 0 to C. Each sequence starts at z[start],
+    independent of p[start]. The result has the same packed layout as z.
     """
-    if z.shape[1] == 1:
-        return z
+    if z.ndim != 2 or p.shape != (z.shape[0],):
+        raise ValueError("expected states [C, D] and gates [C]")
+    if cu.ndim != 1 or cu.numel() < 2 or cu.dtype not in (torch.int32, torch.int64):
+        raise ValueError("expected integer cumulative offsets [B+1]")
+    if z.device != p.device or z.device != cu.device:
+        raise ValueError("states, gates and offsets must share a device")
 
     if ema_backend(z.device) == "triton":
-        return _ParallelEMA.apply(z, p)
+        return _PackedEMA.apply(z, p, cu)
 
-    states = [z[:, 0]]
-    for t in range(1, z.shape[1]):
-        gate = p[:, t, None]
-        states.append(gate * z[:, t] + (1 - gate) * states[-1])
-    return torch.stack(states, dim=1)
+    offsets = cu.tolist()
+    if offsets[0] != 0 or offsets[-1] != len(z) or offsets != sorted(offsets):
+        raise ValueError("offsets must be nondecreasing from 0 to C")
+    dtype = torch.promote_types(z.dtype, p.dtype)
+    acc = torch.promote_types(dtype, torch.float32)
+    z, p = z.to(acc), p.to(acc)
+    # Force the first gate to one while retaining a zero gradient for singletons.
+    first = torch.zeros_like(p, dtype=torch.bool)
+    first[cu[:-1][cu[:-1] < len(z)].long()] = True
+    gates = p.masked_fill(first, 1.0)
+    states = []
+    for start, end in zip(offsets, offsets[1:]):
+        if start == end:
+            continue
+        state = gates[start] * z[start]
+        states.append(state)
+        for t in range(start + 1, end):
+            state = gates[t] * z[t] + (1 - gates[t]) * state
+            states.append(state)
+    return (torch.stack(states) if states else z * gates[:, None]).to(dtype)
 
 
 if triton is not None:
@@ -41,170 +61,90 @@ if triton is not None:
         return a_right * a_left, a_right * b_left + b_right
 
     @triton.jit
-    def _local_scan(
-        X, P, A_LOCAL, B_LOCAL, A_SUMMARY, B_SUMMARY,
-        T: tl.constexpr, D: tl.constexpr, N_CHUNKS: tl.constexpr,
-        BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr, BACKWARD: tl.constexpr,
+    def _packed_scan(
+        X, P, CU, Z, H, OUT, GRAD_P,
+        D: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr,
+        BACKWARD: tl.constexpr,
     ):
-        batch = tl.program_id(0)
-        chunk = tl.program_id(1)
-        tile = tl.program_id(2)
+        seq = tl.program_id(0)
+        start = tl.load(CU + seq).to(tl.int64)
+        end = tl.load(CU + seq + 1).to(tl.int64)
+        length = end - start
         row = tl.arange(0, BLOCK_T)
-        col = tl.arange(0, BLOCK_D)
-        step = chunk * BLOCK_T + row
-        d = tile * BLOCK_D + col
-        t = T - 1 - step if BACKWARD else step
-        valid_t = step < T
-        mask = valid_t[:, None] & (d[None, :] < D)
-        offsets = (batch.to(tl.int64) * T + t[:, None]) * D + d[None, :]
-        x = tl.load(X + offsets, mask, other=0).to(tl.float32)
+        d = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+        carry = tl.full((BLOCK_D,), 0.0, tl.float32)
 
-        if BACKWARD:
-            # Traverse gradients from right to left using the next gate.
-            next_gate = tl.load(
-                P + batch * T + t + 1, valid_t & (t + 1 < T), other=0
-            ).to(tl.float32)
-            a = tl.where(t == T - 1, 0.0, 1.0 - next_gate)
-            b = x
-        else:
-            gate = tl.load(P + batch * T + t, valid_t, other=0).to(tl.float32)
-            gate = tl.where(t == 0, 1.0, gate)
-            a = 1.0 - gate
-            b = gate[:, None] * x
+        # Each program owns a sequence and feature tile. Only the final
+        # partial block needs masking, regardless of neighboring lengths.
+        for block in range(0, tl.cdiv(length, BLOCK_T)):
+            step = block * BLOCK_T + row
+            t = end - 1 - step if BACKWARD else start + step
+            valid = step < length
+            mask = valid[:, None] & (d[None, :] < D)
+            idx = t[:, None] * D + d[None, :]
+            x = tl.load(X + idx, mask, other=0.0).to(tl.float32)
+            gate = tl.load(P + t, valid, other=0.0).to(tl.float32)
+            gate = tl.where(t == start, 1.0, gate)
 
-        # Padded timesteps hold the identity affine map.
-        a = tl.where(valid_t, a, 1.0)
-        a = tl.broadcast_to(a[:, None], (BLOCK_T, BLOCK_D))
-        a_prefix, b_prefix = tl.associative_scan((a, b), 0, _compose)
-        tl.store(B_LOCAL + offsets, b_prefix, mask)
+            if BACKWARD:
+                # dh[t] = upstream[t] + (1 - p[t+1]) * dh[t+1]
+                following = tl.load(P + t + 1, valid & (t + 1 < end), other=1.0)
+                a = 1.0 - following.to(tl.float32)
+                b = x
+            else:
+                a = 1.0 - gate
+                b = gate[:, None] * x
 
-        last_row = row == BLOCK_T - 1
-        b_last = tl.sum(tl.where(last_row[:, None], b_prefix, 0.0), axis=0)
-        summary = (batch * N_CHUNKS + chunk) * D + d
-        tl.store(B_SUMMARY + summary, b_last, d < D)
+            # Invalid lanes compose as identity, so the final lane always
+            # carries the state of the last valid row into the next block.
+            a = tl.where(valid, a, 1.0)
+            a = tl.broadcast_to(a[:, None], (BLOCK_T, BLOCK_D))
+            mul, bias = tl.associative_scan((a, b), 0, _compose)
+            state = mul * carry[None, :] + bias
+            carry = tl.sum(tl.where(row[:, None] == BLOCK_T - 1, state, 0.0), axis=0)
 
-        # The multiplier is shared across features, so tile zero writes it.
-        if tile == 0:
-            a_scalar = tl.sum(tl.where(col[None, :] == 0, a_prefix, 0.0), axis=1)
-            tl.store(A_LOCAL + batch * T + t, a_scalar, valid_t)
-            a_last = tl.sum(tl.where(last_row, a_scalar, 0.0), axis=0)
-            tl.store(A_SUMMARY + batch * N_CHUNKS + chunk, a_last)
-
-    @triton.jit
-    def _summary_scan(
-        A_SUMMARY, B_SUMMARY, INCOMING,
-        D: tl.constexpr, N_CHUNKS: tl.constexpr,
-        BLOCK_C: tl.constexpr, BLOCK_D: tl.constexpr,
-    ):
-        batch = tl.program_id(0)
-        tile = tl.program_id(1)
-        chunk = tl.arange(0, BLOCK_C)
-        d = tile * BLOCK_D + tl.arange(0, BLOCK_D)
-        offsets = (batch * N_CHUNKS + chunk[:, None]) * D + d[None, :]
-        a = tl.load(
-            A_SUMMARY + batch * N_CHUNKS + chunk, chunk < N_CHUNKS, other=1
-        )
-        b = tl.load(
-            B_SUMMARY + offsets, (chunk[:, None] < N_CHUNKS) & (d[None, :] < D), other=0
-        )
-        a = tl.broadcast_to(a[:, None], (BLOCK_C, BLOCK_D))
-        _, prefix = tl.associative_scan((a, b), 0, _compose)
-
-        # Shift the inclusive prefixes to obtain each chunk's incoming state.
-        tl.store(
-            INCOMING + offsets + D, prefix,
-            (chunk[:, None] + 1 < N_CHUNKS) & (d[None, :] < D),
-        )
-        tl.store(INCOMING + batch * N_CHUNKS * D + d, 0.0, d < D)
-
-    @triton.jit
-    def _correct_scan(
-        A_LOCAL, B_LOCAL, INCOMING, Z, P, H, OUT, GRAD_P,
-        T: tl.constexpr, D: tl.constexpr, N_CHUNKS: tl.constexpr,
-        BLOCK_T: tl.constexpr, BLOCK_D: tl.constexpr, BACKWARD: tl.constexpr,
-    ):
-        batch = tl.program_id(0)
-        chunk = tl.program_id(1)
-        tile = tl.program_id(2)
-        step = chunk * BLOCK_T + tl.arange(0, BLOCK_T)
-        d = tile * BLOCK_D + tl.arange(0, BLOCK_D)
-        t = T - 1 - step if BACKWARD else step
-        valid_t = step < T
-        mask = valid_t[:, None] & (d[None, :] < D)
-        p_offsets = batch * T + t
-        offsets = (batch.to(tl.int64) * T + t[:, None]) * D + d[None, :]
-        a = tl.load(A_LOCAL + p_offsets, valid_t, other=1)
-        b = tl.load(B_LOCAL + offsets, mask, other=0)
-        incoming = tl.load(
-            INCOMING + (batch * N_CHUNKS + chunk) * D + d, d < D, other=0
-        )
-        result = a[:, None] * incoming[None, :] + b
-
-        if BACKWARD:
-            gate = tl.load(P + p_offsets, valid_t, other=0).to(tl.float32)
-            gate = tl.where(t == 0, 1.0, gate)
-            tl.store(OUT + offsets, gate[:, None] * result, mask)
-
-            z = tl.load(Z + offsets, mask, other=0).to(tl.float32)
-            h_prev = tl.load(H + offsets - D, mask & (t[:, None] > 0), other=0)
-            grad_p = tl.sum(tl.where(mask, result * (z - h_prev), 0.0), axis=1)
-            # Hidden tiles contribute to a shared gate gradient.
-            tl.atomic_add(GRAD_P + p_offsets, grad_p, valid_t & (t > 0), sem="relaxed")
-        else:
-            tl.store(OUT + offsets, result, mask)
+            if BACKWARD:
+                tl.store(OUT + idx, gate[:, None] * state, mask)
+                z = tl.load(Z + idx, mask, other=0.0).to(tl.float32)
+                prev = tl.load(H + idx - D, mask & (t[:, None] > start), other=0.0)
+                dp = tl.sum(state * (z - prev), axis=1)
+                # All feature tiles contribute to the same scalar gate.
+                tl.atomic_add(GRAD_P + t, dp, valid & (t > start), sem="relaxed")
+            else:
+                tl.store(OUT + idx, state, mask)
 
 
-def _launch_scan(x, p, *, z=None, h=None):
-    batch, length, hidden = x.shape
-    block_t, block_d = 128, 32
-    n_chunks = triton.cdiv(length, block_t)
-    hidden_tiles = triton.cdiv(hidden, block_d)
-    grid = (batch, n_chunks, hidden_tiles)
+def _launch_scan(x, p, cu, *, z=None, h=None):
     backward = z is not None
-    fp32 = {"device": x.device, "dtype": torch.float32}
-
-    a_local = torch.empty((batch, length), **fp32)
-    b_local = torch.empty(x.shape, **fp32)
-    a_summary = torch.empty((batch, n_chunks), **fp32)
-    b_summary = torch.empty((batch, n_chunks, hidden), **fp32)
-    incoming = torch.empty_like(b_summary)
-
-    _local_scan[grid](
-        x, p, a_local, b_local, a_summary, b_summary,
-        length, hidden, n_chunks, block_t, block_d, backward,
-    )
-    _summary_scan[(batch, hidden_tiles)](
-        a_summary, b_summary, incoming, hidden, n_chunks,
-        triton.next_power_of_2(n_chunks), block_d,
-    )
-
+    hidden = x.shape[1]
+    block_d = 32
+    grid = (cu.numel() - 1, triton.cdiv(hidden, block_d))
     if backward:
         out = torch.empty_like(z)
-        grad_p = torch.zeros(p.shape, **fp32)
+        grad_p = torch.zeros_like(p, dtype=torch.float32)
     else:
-        out = torch.empty_like(b_local)
-        # The forward specialization does not read these arguments.
+        out = torch.empty_like(x, dtype=torch.float32)
+        # Forward never reads the backward-only pointers.
         z, h, grad_p = x, out, p
-
-    _correct_scan[grid](
-        a_local, b_local, incoming, z, p, h, out, grad_p,
-        length, hidden, n_chunks, block_t, block_d, backward,
+    _packed_scan[grid](
+        x, p, cu, z, h, out, grad_p,
+        D=hidden, BLOCK_T=128, BLOCK_D=block_d, BACKWARD=backward,
     )
     if backward:
-        return out, grad_p.to(p.dtype)
+        return out, grad_p.to(p.dtype), None
     return out
 
 
-class _ParallelEMA(torch.autograd.Function):
+class _PackedEMA(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, z, p):
-        z, p = z.contiguous(), p.contiguous()
-        h = _launch_scan(z, p)
-        ctx.save_for_backward(z, p, h)
+    def forward(ctx, z, p, cu):
+        z, p, cu = z.contiguous(), p.contiguous(), cu.contiguous()
+        h = _launch_scan(z, p, cu)
+        ctx.save_for_backward(z, p, cu, h)
         return h.to(torch.promote_types(z.dtype, p.dtype))
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
-        z, p, h = ctx.saved_tensors
-        return _launch_scan(grad_output.contiguous(), p, z=z, h=h)
+        z, p, cu, h = ctx.saved_tensors
+        return _launch_scan(grad_output.contiguous(), p, cu, z=z, h=h)

@@ -54,41 +54,12 @@ class Decoder(nn.Module):
         self.linear = nn.Linear(d_hidden, d_hidden, bias=False)
 
     def forward(self, z, p, b, x, cu):
-
-        ############
-        # lengths = cu[1:] - cu[:-1]
-        # #width = int(lengths.max().item())
-        # width = self.context_len
-
-        # t = torch.arange(width, device=z.device)
-        # valid = t[None, :] < lengths[:, None]
-        # rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
-
-        # z_dense = z[rows].masked_fill(~valid[..., None], 0)
-        # #p_dense = p[rows].masked_fill(~valid, 0)
-        # p_dense = p
-        # smooth_z = decoder_ema(z_dense, p_dense)
-
-        ############
-
-
-        #smooth_z = decoder_ema(z, p[:, :z.shape[1]])
-        #
-        lengths = cu[1:] - cu[:-1]                     # (B,)
-        t = torch.arange(self.context_len, device=z.device)
-        valid = t[None, :] < lengths[:, None]          # (B, context_len)
-        rows = (cu[:-1, None] + t[None, :]).masked_fill(~valid, 0)
-
-        z_dense = z[rows].masked_fill(~valid[..., None], 0)
-        p_dense = p[b][rows].masked_fill(~valid, 0)
-        smooth_z = decoder_ema(z_dense, p_dense)
-
+        smooth_z = decoder_ema(z, p[b], cu)
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
-        b = b.long()
-        chunk_indices = b.cumsum(dim=1) - 1
-        batch_indices = torch.arange(smooth_z.shape[0], device=smooth_z.device).unsqueeze(1)
-        z = smooth_z[batch_indices, chunk_indices]
+        # Every row starts with a boundary. Shift local chunk IDs into packed space.
+        chunk_indices = cu[:-1, None] + b.cumsum(dim=1) - 1
+        z = smooth_z[chunk_indices]
         z = ste_c * z
 
         z = z + self.linear(x)

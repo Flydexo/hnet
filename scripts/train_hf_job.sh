@@ -158,11 +158,15 @@ if not torch.cuda.is_available():
     raise SystemExit(f"Locked PyTorch requires a working CUDA {torch.version.cuda} driver.")
 if not torch.cuda.is_bf16_supported(including_emulation=False) or ema_backend(device) != "triton":
     raise SystemExit("H-Net training requires native BF16 and Triton on this GPU.")
-z = torch.ones((1, 129, 33), device=device, dtype=torch.bfloat16, requires_grad=True)
-p = torch.full((1, 129), 0.5, device=device, requires_grad=True)
-h = decoder_ema(z, p)
+z = torch.ones((130, 33), device=device, dtype=torch.bfloat16)
+z[0] = -2
+z.requires_grad_()
+p = torch.full((130,), 0.5, device=device, requires_grad=True)
+cu = torch.tensor([0, 1, 130], device=device, dtype=torch.int32)
+h = decoder_ema(z, p, cu)
 h.sum().backward()
-torch.testing.assert_close(h, torch.ones_like(h))
+torch.testing.assert_close(h, z.float())
+torch.testing.assert_close(z.grad[0], torch.ones_like(z[0]))
 torch.testing.assert_close(p.grad, torch.zeros_like(p))
 model = HNet(dict_size=6, context_len=32, ed_hidden=64, en_layers=1, en_heads=4,
              d_hidden=128, n_layers=1, n_heads=8, window_size=16).to(device)
@@ -171,7 +175,7 @@ with torch.autocast("cuda", dtype=torch.bfloat16):
     logits, _, _ = model(tokens)
 loss = logits.float().square().mean()
 loss.backward()
-if not torch.isfinite(loss) or not torch.isfinite(model.sequence_model.layers[0].layers[0].mla.qkv.weight.grad).all():
+if not torch.isfinite(loss) or not torch.isfinite(model.encoder_sequence_model.layers[0].layers[0].mla.qkv.weight.grad).all():
     raise SystemExit("H-Net CUDA smoke test produced nonfinite values.")
 print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA | FlashSigmoid")
 '
