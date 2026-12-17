@@ -206,6 +206,7 @@ class Transformer(nn.Module):
         )
         self.norm = nn.RMSNorm(d_hidden)
         self.varlen = varlen
+        self.lm_head = nn.Linear(d_hidden, dict_size,bias=False)
 
     def compute_hidden_layer(self, x, embed=True, cu=None):
         if embed:
@@ -214,7 +215,7 @@ class Transformer(nn.Module):
         return self.norm(output)
 
     def forward(self, x, embed=True, cu=None):
-        return self.compute_hidden_layer(x, embed, cu)@self.embedding.weight.T
+        return self.lm_head(self.compute_hidden_layer(x, embed, cu))
 
 class SwiGLU(nn.Module):
     def __init__(self, d_hidden):

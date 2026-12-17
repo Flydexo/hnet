@@ -3,6 +3,7 @@ from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from hnet.ema_kernels import decoder_ema
 from hnet.transformer import Transformer
+import torch.nn.init as init
 
 class Encoder(nn.Module):
     def __init__(self, d_hidden):
@@ -10,6 +11,8 @@ class Encoder(nn.Module):
         self.d_hidden = d_hidden
         self.q = nn.Linear(d_hidden, d_hidden, bias=False)
         self.k = nn.Linear(d_hidden, d_hidden, bias=False)
+        init.eye_(self.q.weight)
+        init.eye_(self.k.weight)
         self.register_buffer(
             "one",
             torch.tensor([1]).unsqueeze(1),
@@ -28,7 +31,7 @@ class Encoder(nn.Module):
         nq = torch.linalg.vector_norm(q, dim=-1)
         nk = torch.linalg.vector_norm(k, dim=-1)
         dot_prod = (q * k).sum(-1)
-        p = 0.5 * (1 - dot_prod / (nq * nk))
+        p = torch.clamp(0.5 * (1 - dot_prod / (nq * nk)), 0, 1)
         p = torch.concat(
             (self.one.expand(p.shape[0], 1), p),
             dim=1,
@@ -52,12 +55,12 @@ class Decoder(nn.Module):
         super().__init__()
         self.context_len = context_len
         self.linear = nn.Linear(d_hidden, d_hidden, bias=False)
+        init.zeros_(self.linear.weight)
 
     def forward(self, z, p, b, x, cu):
         smooth_z = decoder_ema(z, p[b], cu)
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
-        # Every row starts with a boundary. Shift local chunk IDs into packed space.
         chunk_indices = cu[:-1, None] + b.cumsum(dim=1) - 1
         z = smooth_z[chunk_indices]
         z = ste_c * z
@@ -69,7 +72,7 @@ class Decoder(nn.Module):
 class DimIncreaser(nn.Module):
     def __init__(self, input_d, output_d):
         super().__init__()
-        self.vector = nn.Parameter(torch.randn(output_d - input_d))
+        self.vector = nn.Parameter(torch.zeros(output_d - input_d))
 
     def forward(self, x):
         ones = [1 for _ in range(len(x.shape) - 1)]

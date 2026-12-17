@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from hnet.hnet import HNet
 from torch.optim.lr_scheduler import LambdaLR
 import math
+from torch.nn.utils import clip_grad_norm_
+import numpy as np
 
 @contextmanager
 def maybe_profile(activities, record_shapes,
@@ -44,6 +46,28 @@ def maybe_profile(activities, record_shapes,
 
 TOKENIZER = {"<pad>": 0, "A": 1, "T": 2, "C": 3, "G": 4, "N": 5}
 
+LUT = np.full(256, 255, dtype=np.uint8)
+
+for base, token in TOKENIZER.items():
+    if len(base) == 1:
+        LUT[ord(base)] = token
+
+
+def tokenize(batch):
+    sequences = batch["sequence"]
+
+    raw = np.frombuffer(
+        "".join(sequences).encode("ascii"),
+        dtype=np.uint8,
+    )
+
+    ids = LUT[raw].reshape(len(sequences), -1)
+
+    if (ids == 255).any():
+        raise ValueError("Unknown DNA base")
+
+    return {"input_ids": ids}
+
 def ratio_loss(probabilities, boundaries, compression_ratio):
     probability_sum = probabilities.float().mean(dim=1)
     boundary_sum = boundaries.float().mean(dim=1)
@@ -63,22 +87,24 @@ def main(cfg: DictConfig) -> None:
     train_set = load_dataset(
         cfg.data.name, split=cfg.data.train_split, token=os.getenv("HF_TOKEN") or None
     )
+    train_set = train_set.map(tokenize, batched=True, remove_columns=train_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
+
     test_set = load_dataset(
         cfg.data.name, split=cfg.data.test_split, token=os.getenv("HF_TOKEN") or None
     )
+    test_set = test_set.map(tokenize, batched=True, remove_columns=test_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
 
     dataloader = DataLoader(
-        train_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
+        train_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size, pin_memory=device.type =="cuda"
     )
 
     test_dataloader = DataLoader(
-        test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
+        test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size, pin_memory=device.type =="cuda"
     )
-
 
     model = HNet(**cfg.model).to(device)
 
-    if  cfg.compilation.enabled:
+    if cfg.compilation.enabled:
         model = torch.compile(
             model,
             fullgraph=cfg.compilation.fullgraph,
@@ -87,8 +113,18 @@ def main(cfg: DictConfig) -> None:
             mode=cfg.compilation.mode
         )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
-    ce_loss = nn.CrossEntropyLoss()
+    # Optimizer
+
+    decay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim >= 2]
+    nodecay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim < 2]
+    optim_groups = [
+        {"params": decay_params},
+        {"params": nodecay_params, "weight_decay": 0.0},
+    ]
+    optimizer = torch.optim.AdamW(optim_groups, lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
+
+
+    ce_loss = nn.CrossEntropyLoss(ignore_index=TOKENIZER["<pad>"])
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     def lambda_scheduler(step):
@@ -148,21 +184,29 @@ def main(cfg: DictConfig) -> None:
                         start.record()
                     with record_function("loading & transforming batch"):
                         sequences = batch["sequence"]
-                        encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
-                        padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
-                        chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
-                        input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+                        #encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
+                        #padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
+                        #chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
+                        #input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+                        #
+                        ids = batch["input_ids"].to(device, dtype=torch.long, non_blocking=True)
                     with torch.autocast("cuda", torch.bfloat16):
+                        targets = torch.zeros_like(ids)
+                        targets[:, :-1] = ids[:, 1:]
+
+                        input_ids = ids.view(-1, context_len)
+                        targets = targets.view(-1, context_len)
+
                         with record_function("model forward"):
                             logits, p, b = model(input_ids)
                         logits = logits[:, :-1, :].transpose(-2, -1)
-                        target = input_ids[..., 1:]
-                        cross_entropy = ce_loss(logits, target)
+                        cross_entropy = ce_loss(logits, targets)
                         routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
                         batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
                     with record_function("backward"):
                         batch_loss.backward()
                     with record_function("optimizing"):
+                        clip_grad_norm_(model.parameters(), max_norm=1.0)
                         optimizer.step()
                         scheduler.step()
                         optimizer.zero_grad()
@@ -230,15 +274,13 @@ def main(cfg: DictConfig) -> None:
         #     print(f"Saved checkpoint to {checkpoint_path}")
 
         for i, batch in enumerate(test_dataloader):
-            sequences = batch["sequence"]
-            encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
-            padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
-            chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
-            input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+            ids = batch["input_ids"]
+            targets = torch.zeros_like(ids)
+            targets[:,:-1] = ids[:,1:]
+            input_ids = ids.view(-1, context_len).to(device)
+            targets = targets.view(-1, context_len).to(device)
             logits, p, b = model(input_ids)
-            logits = logits[:, :-1, :].transpose(-2, -1)
-            target = input_ids[..., 1:]
-            cross_entropy = ce_loss(logits, target)
+            cross_entropy = ce_loss(logits.transpose(1, 2), targets)
             cross_entropy_value = cross_entropy.item()
             trackio.log(
                 {
