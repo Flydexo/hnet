@@ -80,19 +80,19 @@ if [[ "$mode" == build-wheel ]]; then
 else
     secrets_file=${HNET_JOB_SECRETS_FILE:-.env}
     if [[ -r "$secrets_file" ]]; then
-        job_options+=(--secrets-file "$secrets_file")
+        # Publishing runs on this machine. Keep its credentials off the GPU.
+        grep -Ev '^[[:space:]]*(export[[:space:]]+)?TRACKIO_(SERVER_URL|WRITE_TOKEN)[[:space:]]*=' \
+            "$secrets_file" > "$bundle_dir/job.env" || [[ $? == 1 ]]
+        if grep -q '=' "$bundle_dir/job.env"; then
+            job_options+=(--secrets-file "$bundle_dir/job.env")
+        fi
     elif [[ -n "${HNET_JOB_SECRETS_FILE:-}" || -e "$secrets_file" ]]; then
         printf 'Cannot read secrets file %s\n' "$secrets_file" >&2
         exit 2
     fi
-    for secret in HF_TOKEN TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN; do
-        if [[ -n "${!secret:-}" ]] && {
-            [[ ! -r "$secrets_file" ]] ||
-            ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?${secret}[[:space:]]*=" "$secrets_file"
-        }; then
-            job_options+=(--secrets "$secret")
-        fi
-    done
+    if [[ -n "${HF_TOKEN:-}" ]] && ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?HF_TOKEN[[:space:]]*=' "$bundle_dir/job.env" 2>/dev/null; then
+        job_options+=(--secrets HF_TOKEN)
+    fi
 fi
 
 run_command=$(cat <<'REMOTE'
@@ -119,42 +119,16 @@ if [[ "$mode" == build-wheel ]]; then
     HNET_REQUIRE_WHEEL_CACHE=1 bash scripts/install_flash_attn.sh "$cache_root"
     exit 0
 fi
-export TRACKIO_DIR="$PWD/trackio"
-mkdir -p "$TRACKIO_DIR"
-trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
+# Trackio writes atomic JSONL fragments locally. Copy only closed files to
+# the bucket, which need not support atomic rename or SQLite locks.
+unset TRACKIO_SERVER_URL TRACKIO_WRITE_TOKEN TRACKIO_SPACE_ID
+export TRACKIO_DIR="$PWD/trackio" TRACKIO_STORAGE_MODE=jsonl
+export HNET_TRACKIO_BUCKET="$artifact_dir/trackio"
 bash scripts/install_flash_attn.sh "$cache_root"
 uv run --no-sync python -c '
-import os
-from urllib.parse import urljoin
-
-import httpx2
 import torch
 from hnet.ema_kernels import decoder_ema, ema_backend
 from hnet.hnet import HNet
-from trackio.utils import parse_trackio_server_url
-
-server_url = os.getenv("TRACKIO_SERVER_URL")
-if server_url:
-    base_url, write_token = parse_trackio_server_url(server_url)
-    write_token = write_token or os.getenv("TRACKIO_WRITE_TOKEN")
-    headers = {"X-Trackio-Write-Token": write_token} if write_token else {}
-    try:
-        response = httpx2.get(
-            urljoin(base_url.rstrip("/") + "/", "version"),
-            headers=headers,
-            timeout=5,
-            follow_redirects=False,
-        )
-    except httpx2.RequestError as error:
-        print(f"Trackio version check failed ({type(error).__name__}).")
-    else:
-        ray_id = response.headers.get("CF-Ray", "unavailable")
-        mitigated = response.headers.get("CF-Mitigated") == "challenge"
-        print(
-            f"Trackio version check returned HTTP {response.status_code} "
-            f"(Cloudflare Ray ID: {ray_id}, challenge: {mitigated})."
-        )
-
 
 device = torch.device("cuda")
 if not torch.cuda.is_available():
@@ -182,15 +156,15 @@ if not torch.isfinite(loss) or not torch.isfinite(model.encoder_sequence_model.l
     raise SystemExit("H-Net CUDA smoke test produced nonfinite values.")
 print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA | FlashAttention-2")
 '
-uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" \
+uv run --no-sync python scripts/train_with_bucket.py "trackio.run_name=$run_id" \
     device=cuda "checkpoint_path=$artifact_dir/model.pt" \
     "++trace_path=$artifact_dir/trace.json" "$@"
 REMOTE
 )
 
 git archive --format=tar.gz "$revision" -- \
-    .python-version README.md pyproject.toml uv.lock scripts/install_flash_attn.sh \
-    src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/hnet.py src/hnet/ema_kernels.py \
+    .python-version README.md pyproject.toml uv.lock scripts/install_flash_attn.sh scripts/train_with_bucket.py \
+    src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/mfu.py src/hnet/hnet.py src/hnet/ema_kernels.py \
     src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
     > "$bundle_dir/source.tar.gz"
 
@@ -210,3 +184,12 @@ else
     printf 'Download command: hf buckets sync %q %q\n' "$bucket_uri/$run_path" "./outputs/$run_id"
 fi
 hf jobs run "${job_options[@]}" -- "$image" bash -c "$run_command" hnet "$run_path" "$run_id" "$mode" "$@"
+if [[ "$mode" == train ]]; then
+    publisher=(uv run --locked python -u scripts/publish_trackio.py "$bucket_uri/$run_path/trackio")
+    mkdir -p "outputs/$run_id"
+    log="outputs/$run_id/publisher.log"
+    nohup "${publisher[@]}" --follow > "$log" 2>&1 < /dev/null &
+    printf 'Trackio publisher log: %s\nReplay command:' "$log"
+    printf ' %q' "${publisher[@]}"
+    printf '\n'
+fi

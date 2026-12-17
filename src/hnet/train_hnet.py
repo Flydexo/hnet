@@ -20,6 +20,7 @@ from hnet.ema_kernels import ema_backend
 from torch.profiler import ProfilerActivity, record_function
 from contextlib import contextmanager
 from hnet.hnet import HNet
+from hnet.mfu import ModelFlops, peak_tflops, utilization
 from torch.optim.lr_scheduler import LambdaLR
 import math
 from torch.nn.utils import clip_grad_norm_
@@ -203,12 +204,15 @@ def main(cfg: DictConfig) -> None:
 
     scheduler = LambdaLR(optimizer, lr_lambda=lambda_scheduler)
 
+    estimate = ModelFlops(base_model, cfg.model) if cfg.profiling.enabled else None
+    peak = peak_tflops(device, cfg.profiling.peak_tflops) if estimate else None
     trackio.init(
         project=cfg.trackio.project,
         name=cfg.trackio.run_name,
         server_url=os.getenv("TRACKIO_SERVER_URL") or None,
         config={
             **OmegaConf.to_container(cfg, resolve=True),
+            "peak_tflops": peak,
             "ema_backend": ema_backend(device),
             "sequence_attention_backend": "metal_flash_attn" if device.type == "mps" else "flash_attn",
             "total_params": total_params,
@@ -240,6 +244,7 @@ def main(cfg: DictConfig) -> None:
             with record_function("training_loop"):
                 step = 0
                 interval_bases = 0
+                interval_flops = 0
                 interval_start = synchronized_time(device)
                 while step < limit:
                     for batch in dataloader:
@@ -283,11 +288,17 @@ def main(cfg: DictConfig) -> None:
                             events.append((start, end))
                             lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
                             vram.append(torch.cuda.max_memory_allocated())
-                        if cfg.profiling.enabled:
+                        if estimate:
+                            interval_flops += estimate(b)
                             prof.step()
                         if log_step:
                             elapsed = synchronized_time(device) - interval_start
+                            performance = {}
+                            if estimate:
+                                performance = utilization(interval_flops.item(), elapsed, peak)
+                                interval_flops = 0
                             trackio.log({
+                                **performance,
                                 "train/loss": batch_loss.item(),
                                 "train/cross_entropy": cross_entropy.item(),
                                 "train/ratio_loss": routing_loss.item(),

@@ -22,6 +22,14 @@ Set `checkpoint_path` to override it. The file includes model, optimizer and
 scheduler states, completed steps and resolved configuration. Enable
 `profiling.enabled=true` to write `trace.json` there or set `trace_path`.
 Trackio records the attention backend, loss components and routing statistics.
+With `profiling.enabled=true`, each throughput interval includes
+`performance/model_tflops` and `performance/mfu` (a fraction, so 0.25 means 25%).
+The estimate counts forward and backward linear layers and causal attention
+using the actual routed lengths and sliding window. It excludes elementwise
+operations and EMA. Compilation and trace export can depress measured throughput.
+Set `profiling.peak_tflops=125` to specify dense peak throughput for the training
+precision. A10G and several other CUDA models are detected automatically. Unknown
+devices log TFLOP/s alone until you set a peak.
 
 ## Hugging Face Jobs
 
@@ -45,8 +53,8 @@ A10G) with a 60-minute timeout to cover the source build and training. Override
 these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
 Hydra overrides after the bucket name or the optional `--` separator.
 They take precedence over the launcher's training defaults. The job starts
-detached and prints the job ID and the command for downloading its outputs. The bucket stores `model.pt` and any local
-Trackio logs. Follow live output with `hf jobs logs --follow JOB_ID`. Set
+detached and prints the job ID and the command for downloading its outputs. The bucket stores `model.pt` and the run’s
+Trackio training and system metrics. Follow live output with `hf jobs logs --follow JOB_ID`. Set
 `HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
 
 Populate the wheel cache before launching a GPU job with
@@ -59,13 +67,24 @@ On a Linux machine with a matching NVIDIA CUDA toolkit and C++ compiler, run
 `uv sync --locked` followed by `scripts/install_flash_attn.sh` to install the
 same extension into the local project environment.
 
-The launcher sends the repository's `.env` as encrypted job secrets and uses its
-`TRACKIO_SERVER_URL` to send metrics to Trackio. Set `TRACKIO_WRITE_TOKEN` there
-if your server requires it. Exported values for `HF_TOKEN`, `TRACKIO_SERVER_URL`,
-and `TRACKIO_WRITE_TOKEN` are used when the file leaves those keys unset.
-Set `HNET_JOB_SECRETS_FILE` to use a different file. For a Trackio HTTP 403,
-check the job log for the Cloudflare Ray ID and match it against the
-server's security events to identify where the request was blocked.
+The launcher reads `.env` or `HNET_JOB_SECRETS_FILE`. File values take precedence
+over exported variables. It keeps `TRACKIO_SERVER_URL` and `TRACKIO_WRITE_TOKEN`
+on the launch machine and forwards other job secrets, including `HF_TOKEN`.
+The GPU writes native Trackio JSONL fragments to
+`hnet-runs/RUN/trackio/inbox/` every 15 seconds and flushes on training exit.
+An abrupt container kill can lose the last unsynced interval.
+
+To avoid Cloudflare challenges from HF Jobs, a detached publisher runs on the
+launch machine when a server URL is configured. It needs `uv`, authenticated
+`hf` bucket access, and connectivity to Trackio. It polls every 30 seconds for
+up to 24 hours. Check `outputs/RUN/publisher.log`. If the machine went offline,
+replay the completed run with the printed command. Replay preserves Trackio log
+IDs for deduplication.
+
+```bash
+uv run --locked python scripts/publish_trackio.py hf://buckets/ORG/BUCKET/hnet-runs/RUN/trackio
+```
+
 See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-training).
 
 ## TODO

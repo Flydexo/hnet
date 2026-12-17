@@ -19,6 +19,7 @@ data:
   num_proc: 4
 
 profiling:
+  peak_tflops: null
   enabled: false
 
 compilation:
