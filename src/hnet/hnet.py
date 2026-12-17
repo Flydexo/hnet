@@ -1,9 +1,9 @@
 import torch
 from torch import nn
-from torch.nn.utils.rnn import pad_sequence
 from hnet.ema_kernels import decoder_ema
 from hnet.transformer import Transformer
 import torch.nn.init as init
+from torch.nn.functional import normalize
 
 class Encoder(nn.Module):
     def __init__(self, d_hidden):
@@ -28,21 +28,16 @@ class Encoder(nn.Module):
         B, T, D = x.shape
         q = self.q(x)[:, 1:, :]
         k = self.k(x)[:, :-1, :]
-        nq = torch.linalg.vector_norm(q, dim=-1)
-        nk = torch.linalg.vector_norm(k, dim=-1)
-        dot_prod = (q * k).sum(-1)
-        p = torch.clamp(0.5 * (1 - dot_prod / (nq * nk)), 0, 1)
+        q = normalize(q.float(), dim=-1, eps=1e-8)
+        k = normalize(k.float(), dim=-1, eps=1e-8)
+        cos_sim = (q * k).sum(-1)
+        p = (0.5 * (1-cos_sim)).clamp(0, 1)
         p = torch.concat(
             (self.one.expand(p.shape[0], 1), p),
             dim=1,
         )
         with torch.autocast("cuda", enabled=False):
             b = (p.float()) >= 0.5
-        # cu = b.reshape(-1)*torch.arange(1, B*T+1, device=x.device)
-        # idx = torch.cat((self.zero, cu.nonzero()), dim=0)
-        # cu = cu[idx].reshape(-1).to(torch.int32)
-        # x = x.reshape(-1, x.shape[-1])
-        # return x, p, b, cu
 
         lengths = b.sum(dim=1, dtype=torch.int32)          # (32,)
         ends = lengths.cumsum(dim=0, dtype=torch.int32)

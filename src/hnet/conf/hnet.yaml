@@ -19,7 +19,7 @@ loss:
 
 trackio:
   project: hnet
-  run_name: test
+  run_name: chunked-ema
 
 checkpoint_path: null
 trace_path: null
