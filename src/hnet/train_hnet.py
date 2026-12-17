@@ -1,6 +1,7 @@
 """Train H-Net with the notebook's next-token training loop."""
 
 import os
+from time import perf_counter
 from pathlib import Path
 
 from hydra.core.hydra_config import HydraConfig
@@ -76,6 +77,39 @@ def ratio_loss(probabilities, boundaries, compression_ratio):
     return loss.mean()
 
 
+@torch.no_grad()
+def routing_metrics(probabilities, boundaries):
+    # Every context starts with a forced boundary. The next row's first
+    # boundary closes the previous row's last chunk, including singleton rows.
+    mask = boundaries.bool().cpu().numpy()
+    starts = np.flatnonzero(mask)
+    lengths = np.diff(starts, append=mask.size)
+    p50, p95 = np.percentile(lengths, [50, 95])
+    probs = probabilities.float()
+    return {
+        "routing/boundary_fraction": starts.size / mask.size,
+        "routing/mean_probability": probs.mean().item(),
+        "routing/compression_ratio": mask.size / starts.size,
+        "routing/chunk_length_p50": float(p50),
+        "routing/chunk_length_p95": float(p95),
+        "routing/probability_std": probs.std(correction=0).item(),
+        "routing/forced_only_fraction": float((mask.sum(axis=1) == 1).mean()),
+    }
+
+
+def gradient_norm(module):
+    grads = [param.grad for param in module.parameters() if param.grad is not None]
+    return nn.utils.get_total_norm(grads)
+
+
+def synchronized_time(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+    return perf_counter()
+
+
 def artifact_path(configured, filename):
     if configured:
         return Path(get_original_cwd()) / configured
@@ -137,6 +171,11 @@ def main(cfg: DictConfig) -> None:
     optimizer = torch.optim.AdamW(optim_groups, lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
 
 
+    # Track the live parameter groups even when both stages share a schedule.
+    groups = {id(param): group for group in optimizer.param_groups for param in group["params"]}
+    outer_group = groups[id(base_model.encoder_sequence_model.norm.weight)]
+    inner_group = groups[id(base_model.transformer.norm.weight)]
+
     ce_loss = nn.CrossEntropyLoss(ignore_index=TOKENIZER["<pad>"])
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -196,8 +235,13 @@ def main(cfg: DictConfig) -> None:
         ) as prof:
             with record_function("training_loop"):
                 step = 0
+                interval_bases = 0
+                interval_start = synchronized_time(device)
                 while step < limit:
                     for batch in dataloader:
+                        log_step = step == 0 or (step + 1) % 10 == 0 or step + 1 == limit
+                        metrics = {} if log_step else None
+                        interval_bases += batch["input_ids"].numel()
                         if device.type == "cuda":
                             start = torch.cuda.Event(enable_timing=True)
                             end = torch.cuda.Event(enable_timing=True)
@@ -212,16 +256,20 @@ def main(cfg: DictConfig) -> None:
                             targets = targets.view(-1, context_len)
 
                             with record_function("model forward"):
-                                logits, p, b = model(input_ids)
+                                logits, p, b = model(input_ids, metrics=metrics)
                             logits = logits.transpose(-2, -1)
                             cross_entropy = ce_loss(logits, targets)
                             routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
-                            batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
+                            weighted_ratio_loss = cfg.loss.ratio_loss_coefficient * routing_loss
+                            batch_loss = cross_entropy + weighted_ratio_loss
                         with record_function("backward"):
                             batch_loss.backward()
                         with record_function("optimizing"):
-                            clip_grad_norm_(model.parameters(), max_norm=1.0)
-                            used_lr = optimizer.param_groups[0]["lr"]
+                            if log_step:
+                                router_norm = gradient_norm(base_model.encoder)
+                                inner_norm = gradient_norm(base_model.transformer)
+                                outer_lr, inner_lr = outer_group["lr"], inner_group["lr"]
+                            global_norm = clip_grad_norm_(model.parameters(), max_norm=1.0)
                             optimizer.step()
                             scheduler.step()
                             optimizer.zero_grad()
@@ -233,15 +281,26 @@ def main(cfg: DictConfig) -> None:
                             vram.append(torch.cuda.max_memory_allocated())
                         if cfg.profiling.enabled:
                             prof.step()
-                        if step == 1 or step % 10 == 0 or step == limit:
+                        if log_step:
+                            elapsed = synchronized_time(device) - interval_start
                             trackio.log({
                                 "train/loss": batch_loss.item(),
                                 "train/cross_entropy": cross_entropy.item(),
                                 "train/ratio_loss": routing_loss.item(),
-                                "train/lr": used_lr,
-                                "routing/boundary_fraction": b.float().mean().item(),
-                                "routing/forced_only_fraction": (b.sum(1) == 1).float().mean().item(),
+                                "train/weighted_ratio_loss": weighted_ratio_loss.item(),
+                                "train/lr": outer_lr,
+                                **routing_metrics(p, b),
+                                "grad/global_norm": global_norm.item(),
+                                "grad/router_norm": router_norm.item(),
+                                "grad/inner_norm": inner_norm.item(),
+                                **{key: value.item() for key, value in metrics.items()},
+                                "activation/logit_rms": logits.detach().float().square().mean().sqrt().item(),
+                                "optim/lr_outer": outer_lr,
+                                "optim/lr_inner": inner_lr,
+                                "performance/bases_per_second": interval_bases / elapsed,
                             }, step=step)
+                            interval_bases = 0
+                            interval_start = perf_counter()
                         if step == limit:
                             break
 
@@ -297,9 +356,12 @@ def main(cfg: DictConfig) -> None:
                 total_loss += cross_entropy_value
                 total_tokens += (targets != 0).sum().item()
 
+            val_ce = total_loss / total_tokens
             trackio.log(
                 {
-                    "test/cross_entropy": total_loss/total_tokens,
+                    "test/cross_entropy": val_ce,
+                    "val/cross_entropy": val_ce,
+                    "val/bits_per_base": val_ce / math.log(2),
                 },
                 step=step,
             )

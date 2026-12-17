@@ -57,7 +57,7 @@ class Decoder(nn.Module):
         self.linear = nn.Linear(d_hidden, d_hidden, bias=False)
         init.zeros_(self.linear.weight)
 
-    def forward(self, z, p, b, x, cu):
+    def forward(self, z, p, b, x, cu, metrics=None):
         smooth_z = decoder_ema(z, p[b], cu)
         c = torch.where(b, p, 1 - p)
         ste_c = (c + (1 - c).detach()).unsqueeze(-1)
@@ -65,8 +65,11 @@ class Decoder(nn.Module):
         z = smooth_z[chunk_indices]
         z = ste_c * z
 
-        z = z + self.linear(x)
-        return z
+        residual = self.linear(x)
+        if metrics is not None:
+            metrics["activation/residual_rms"] = residual.detach().float().square().mean().sqrt()
+            metrics["activation/main_rms"] = z.detach().float().square().mean().sqrt()
+        return z + residual
 
 
 class DimIncreaser(nn.Module):
@@ -113,11 +116,11 @@ class HNet(nn.Module):
         self.decrease_dim = DimDecreaser(d_hidden, ed_hidden)
         self.decoder = Decoder(ed_hidden, context_len)
 
-    def forward(self, input_bytes):
+    def forward(self, input_bytes, *, metrics=None):
         x = self.encoder_sequence_model.compute_hidden_layer(input_bytes)
         encoded, p, b, cu = self.encoder(x)
         encoded = self.increase_dim(encoded)
         encoded_logits = self.transformer.compute_hidden_layer(encoded, cu=cu, embed=False)
-        z = self.decoder(self.decrease_dim(encoded_logits), p, b, x, cu)
+        z = self.decoder(self.decrease_dim(encoded_logits), p, b, x, cu, metrics=metrics)
         logits = self.decoder_sequence_model(z, embed=False)
         return logits, p, b.to(torch.int64)
