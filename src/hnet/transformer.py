@@ -1,78 +1,50 @@
 import torch
 from torch import nn
-import torch.nn.functional as F
-from datasets import load_dataset
 from functools import reduce
-from torch.utils.data import DataLoader
-from torch.nn.utils.rnn import pad_sequence
-from torch.nn.attention.varlen import varlen_attn
-from flash_attn import flash_attn_varlen_qkvpacked_func, flash_attn_qkvpacked_func
 
-class ChunkedRoPE(nn.Module):
-    def __init__(self, d_hidden, context_len):
-        super().__init__()
-        self.context_len = context_len
-        self.d_hidden = d_hidden
-        theta = 10000 ** (-torch.arange(0, self.d_hidden, 2) / self.d_hidden)
-        positions = torch.arange(0, self.context_len)
-        A = positions.unsqueeze(1) * theta.unsqueeze(0)
-        self.register_buffer(
-            "cos",
-             A.cos(),
-            persistent=False
-        )
-        self.register_buffer(
-            "sin",
-             A.sin(),
-            persistent=False
-        )
-
-    def forward(self, x):
-        #B, H, T, D = x.shape
-        B, T, D = x.shape
-        x_even = x[...,::2]
-        x_odd = x[...,1::2]
-
-        cos = self.cos[0:T,...]
-        sin = self.sin[0:T,...]
-
-        re = x_even * cos - x_odd * sin
-        ro = x_even * sin + x_odd * cos
-
-        return torch.stack((re, ro), dim=-1).flatten(start_dim=-2, end_dim=-1)
 
 class RoPE(nn.Module):
-    def __init__(self, d_hidden, context_len):
+    """Rotate adjacent Q/K pairs within each head, leaving V unchanged."""
+
+    def __init__(self, head_dim, context_len):
         super().__init__()
-        self.context_len = context_len
-        self.d_hidden = d_hidden
-        theta = 10000 ** (-torch.arange(0, self.d_hidden, 2) / self.d_hidden)
-        positions = torch.arange(0, self.context_len)
-        A = positions.unsqueeze(1) * theta.unsqueeze(0)
-        self.register_buffer(
-            "cos",
-             A.cos(),
-            persistent=False
-        )
-        self.register_buffer(
-            "sin",
-             A.sin(),
-            persistent=False
-        )
+        if head_dim % 2:
+            raise ValueError("RoPE requires an even head dimension")
+        freq = 10000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+        angles = torch.outer(torch.arange(context_len, dtype=torch.float32), freq)
+        self.register_buffer("cos", angles.cos(), persistent=False)
+        self.register_buffer("sin", angles.sin(), persistent=False)
 
-    def forward(self, x):
-        #B, H, T, D = x.shape
-        B, T, D = x.shape
-        x_even = x[...,::2]
-        x_odd = x[...,1::2]
+    def forward(self, qkv, cu_seqlens=None):
+        # Merge Q and K heads for one rotation over [B,T,2H,D] or [C,2H,D].
+        qk = qkv[..., :2, :, :].flatten(-3, -2)
+        if qkv.is_cuda:
+            # The Metal flash_attn shim does not expose the Triton submodule.
+            from flash_attn.layers.rotary import apply_rotary_emb
 
-        cos = self.cos[0:T,...]
-        sin = self.sin[0:T,...]
+            rotated = apply_rotary_emb(
+                qk, self.cos, self.sin, interleaved=True, inplace=False,
+                cu_seqlens=cu_seqlens, max_seqlen=self.cos.size(0),
+            )
+        else:
+            if cu_seqlens is None:
+                positions = slice(0, qk.size(1))
+            else:
+                # Subtract each sequence's packed start to reset its chunk positions.
+                starts = torch.repeat_interleave(
+                    cu_seqlens[:-1], cu_seqlens.diff(), output_size=qk.size(0)
+                )
+                positions = torch.arange(qk.size(0), device=qk.device) - starts
+            cos = self.cos[positions].unsqueeze(-2)
+            sin = self.sin[positions].unsqueeze(-2)
+            even, odd = qk[..., ::2], qk[..., 1::2]
+            rotated = torch.stack(
+                (even * cos - odd * sin, even * sin + odd * cos), dim=-1
+            ).flatten(-2).to(qkv.dtype)
 
-        re = x_even * cos - x_odd * sin
-        ro = x_even * sin + x_odd * cos
+        rotated = rotated.unflatten(-2, (2, qkv.size(-2)))
+        return torch.cat((rotated, qkv[..., 2:, :, :]), dim=-3)
 
-        return torch.stack((re, ro), dim=-1).flatten(start_dim=-2, end_dim=-1)
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, d_hidden, n_heads, context_len, window_size=128):
@@ -83,52 +55,24 @@ class MultiHeadAttention(nn.Module):
         self.window_size = window_size
         self.qkv = nn.Linear(d_hidden, 3 * d_hidden, bias=False)
         self.w = nn.Linear(d_hidden, d_hidden, bias=False)
-        self.scale = self.d_head ** -0.5
-        #self.rope = RoPE(d_hidden, context_len)
+        self.rope = RoPE(self.d_head, context_len)
 
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
         if window_size < 1:
             raise ValueError("window_size must be positive")
 
-        # slopes = 2.0 ** (-torch.arange(1, n_heads // 2 + 1, dtype=torch.float32))
-        # self.register_buffer(
-        #     "slopes", torch.cat([slopes, slopes.new_zeros(n_heads % 2), -slopes])
-        # )
-
     def forward(self, x, cu=None):
+        from flash_attn import flash_attn_qkvpacked_func
+
         batch, length, channels = x.shape
         assert length <= self.context_len
 
         qkv = self.qkv(x).reshape(batch, length, 3, self.n_heads, self.d_head)
 
-        output = flash_attn_qkvpacked_func(qkv, causal=True, window_size=(-1, 0))
-
-        # q, k, v = self.qkv(x).reshape(
-        #     batch, length, 3, self.n_heads, self.d_head
-        # ).unbind(dim=2)
-        # q = self.rope(q)
-        # k = self.rope(k)
-        # slopes = self.slopes.float()
-
-        # if x.is_cuda:
-        #     from flash_sigmoid import flash_attn_func
-
-        #     # FlashSigmoid requires fp16 or bf16, including when evaluating without autocast.
-        #     if q.dtype == torch.float32:
-        #         q, k, v = q.bfloat16(), k.bfloat16(), v.bfloat16()
-        #     output = flash_attn_func(
-        #         q, k, v, causal=True, window_size=(self.window_size - 1, 0),
-        #         alibi_slopes=slopes,
-        #     ).to(x.dtype)
-        # else:
-        #     positions = torch.arange(length, device=x.device)
-        #     distance = positions[:, None] - positions
-        #     allowed = (distance >= 0) & (distance < self.window_size)
-        #     scores = (q.transpose(1, 2) @ k.permute(0, 2, 3, 1)) * self.scale
-        #     scores = scores - slopes[:, None, None] * distance
-        #     weights = scores.sigmoid().masked_fill(~allowed, 0).to(v.dtype)
-        #     output = (weights @ v.transpose(1, 2)).transpose(1, 2)
+        output = flash_attn_qkvpacked_func(
+            self.rope(qkv), causal=True, window_size=(self.window_size - 1, 0)
+        )
 
         return self.w(output.reshape(batch, length, channels))
 
@@ -174,25 +118,21 @@ class VariableLengthMultiHeadAttention(nn.Module):
         self.w = nn.Linear(d_hidden, d_hidden, bias=False)
         self.d_head = d_hidden // n_heads
         self.context_len = context_len
-        self.scale = self.d_head ** -0.5
+        self.rope = RoPE(self.d_head, context_len)
 
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
 
 
     def forward(self, x, cu):
+        from flash_attn import flash_attn_varlen_qkvpacked_func
+
         C, D = x.shape # total chunks, d_hidden
 
         qkv = self.qkv(x).reshape(-1, 3, self.n_heads, self.d_head)
-
-        # q,k,v = self.qkv(x).split(self.d_hidden, dim=-1)
-
-        # k = self.rope(k.view(-1,self.n_heads,self.d_head), cu)
-        # q = self.rope(q.view(-1,self.n_heads,self.d_head), cu)
-        # v = v.view(-1,self.n_heads,self.d_head)
-
-        output = flash_attn_varlen_qkvpacked_func(qkv, cu, self.context_len, window_size=(-1, 0))
-        # output = flash_attn_varlen_func(q, k, v, cu, cu, self.context_len, self.context_len, window_size=(-1, 0))
+        output = flash_attn_varlen_qkvpacked_func(
+            self.rope(qkv, cu_seqlens=cu), cu, self.context_len, causal=True
+        )
 
         return self.w(output.reshape(C, D))
 
