@@ -155,6 +155,9 @@ def main(cfg: DictConfig) -> None:
 
     model = HNet(**cfg.model).to(device)
 
+    total_params = sum(p.numel() for p in model.parameters())
+    print(f"Total parameters: {total_params:,}")
+
     base_model = model
     if cfg.compilation.enabled:
         model = torch.compile(

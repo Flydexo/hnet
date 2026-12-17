@@ -1,11 +1,11 @@
-device: mps
+device: cuda
 
 optimizer:
   lr: 0.001
   lr_decay: 0.2
   warmup: 0.1
-  steps: 100
-  test_steps: 1
+  steps: 1000
+  test_steps: 100
   beta1: 0.9
   beta2: 0.95
 
@@ -27,4 +27,4 @@ compilation:
   backend: "inductor"
   fullgraph: false
   dynamic: true
-  enabled: false
+  enabled: true
