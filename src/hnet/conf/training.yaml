@@ -4,8 +4,8 @@ optimizer:
   lr: 0.001
   lr_decay: 0.2
   warmup: 0.1
-  steps: 10000
-  test_steps: 1000
+  steps: 1000
+  test_steps: 100
   beta1: 0.9
   beta2: 0.95
 
