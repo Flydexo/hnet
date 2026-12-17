@@ -2,22 +2,26 @@ device: mps
 
 optimizer:
   lr: 0.001
+  lr_decay: 0.2
+  warmup_steps: 100
+  steps: 1000
+  beta1: 0.9
+  beta2: 0.95
 
 data:
   name: harari/human_grch38_segment_sample
-  split: train
+  train_split: train
+  test_split: train
   shuffle_seed: 42
   batch_size: 1
   num_workers: 1
-
-trackio:
-  project: hnet
 
 profiling:
   enabled: false
 
 compilation:
   mode: "max-autotune"
-  backend: "cudagraphs"
-  fullgraph: true
+  backend: "inductor"
+  fullgraph: false
   dynamic: true
+  enabled: false

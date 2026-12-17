@@ -1,7 +1,6 @@
 import torch
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
-
 from hnet.ema_kernels import decoder_ema
 from hnet.transformer import Transformer
 
@@ -123,7 +122,11 @@ class HNet(nn.Module):
         window_size=128,
     ):
         super().__init__()
-        self.sequence_model = Transformer(
+        self.encoder_sequence_model = Transformer(
+            dict_size=dict_size, d_hidden=ed_hidden, n_layers=en_layers,
+            n_heads=en_heads, context_len=context_len, window_size=window_size,
+        )
+        self.decoder_sequence_model = Transformer(
             dict_size=dict_size, d_hidden=ed_hidden, n_layers=en_layers,
             n_heads=en_heads, context_len=context_len, window_size=window_size,
         )
@@ -137,10 +140,10 @@ class HNet(nn.Module):
         self.decoder = Decoder(ed_hidden, context_len)
 
     def forward(self, input_bytes):
-        x = self.sequence_model.compute_hidden_layer(input_bytes)
+        x = self.encoder_sequence_model.compute_hidden_layer(input_bytes)
         encoded, p, b, cu = self.encoder(x)
         encoded = self.increase_dim(encoded)
         encoded_logits = self.transformer.compute_hidden_layer(encoded, cu=cu, embed=False)
         z = self.decoder(self.decrease_dim(encoded_logits), p, b, x, cu)
-        logits = self.sequence_model(z, embed=False)
+        logits = self.decoder_sequence_model(z, embed=False)
         return logits, p, b.to(torch.int64)

@@ -18,7 +18,8 @@ loss:
   ratio_loss_coefficient: 0.03
 
 trackio:
-  run_name: hnet
+  project: hnet
+  run_name: test
 
 checkpoint_path: null
 trace_path: null

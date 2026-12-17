@@ -4,7 +4,9 @@ import os
 from pathlib import Path
 
 import hydra
+from sympy.printing.codeprinter import Lambda
 import torch
+from torch.optim import lr_scheduler
 import trackio
 from datasets import load_dataset
 from dotenv import load_dotenv
@@ -19,6 +21,8 @@ from hnet.transformer import Transformer
 from torch.profiler import profile, ProfilerActivity, record_function
 from contextlib import contextmanager
 from hnet.hnet import HNet
+from torch.optim.lr_scheduler import LambdaLR
+import math
 
 @contextmanager
 def maybe_profile(activities, record_shapes,
@@ -41,8 +45,8 @@ def maybe_profile(activities, record_shapes,
 TOKENIZER = {"<pad>": 0, "A": 1, "T": 2, "C": 3, "G": 4, "N": 5}
 
 def ratio_loss(probabilities, boundaries, compression_ratio):
-    probability_sum = probabilities.sum(dim=1)
-    boundary_sum = boundaries.sum(dim=1)
+    probability_sum = probabilities.float().mean(dim=1)
+    boundary_sum = boundaries.float().mean(dim=1)
     n = compression_ratio
     loss = n / (n - 1) * (
         (n - 1) * probability_sum * boundary_sum
@@ -56,12 +60,12 @@ def main(cfg: DictConfig) -> None:
     load_dotenv(Path(get_original_cwd()) / ".env")
     device = torch.device(cfg.device)
     context_len = cfg.model.context_len
-    dataset = load_dataset(
-        cfg.data.name, split=cfg.data.split, token=os.getenv("HF_TOKEN") or None
+    train_set = load_dataset(
+        cfg.data.name, split=cfg.data.train_split, token=os.getenv("HF_TOKEN") or None
     )
-    dataset = dataset.shuffle(seed=cfg.data.shuffle_seed).with_format("torch")
-
-    train_set, test_set = torch.utils.data.dataset.random_split(dataset, [0.8, 0.2])
+    test_set = load_dataset(
+        cfg.data.name, split=cfg.data.test_split, token=os.getenv("HF_TOKEN") or None
+    )
 
     dataloader = DataLoader(
         train_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
@@ -71,18 +75,31 @@ def main(cfg: DictConfig) -> None:
         test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size
     )
 
+
     model = HNet(**cfg.model).to(device)
-    model = torch.compile(
-        model,
-        fullgraph=cfg.compilation.fullgraph,
-        dynamic=cfg.compilation.dynamic,
-        backend=cfg.compilation.backend,
-        mode=cfg.compilation.mode
-    )
-    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr)
+
+    if  cfg.compilation.enabled:
+        model = torch.compile(
+            model,
+            fullgraph=cfg.compilation.fullgraph,
+            dynamic=cfg.compilation.dynamic,
+            backend=cfg.compilation.backend,
+            mode=cfg.compilation.mode
+        )
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
     ce_loss = nn.CrossEntropyLoss()
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    def lambda_scheduler(step):
+        if step < cfg.optimizer.warmup_steps:
+            return step/cfg.optimizer.warmup_steps
+        elif step < (1-cfg.optimizer.lr_decay)*cfg.optimizer.steps:
+            return 1.0
+        else:
+            return 1.0-math.sqrt((cfg.optimizer.steps-step)/(cfg.optimizer.lr_decay*cfg.optimizer.steps))
+
+    scheduler = LambdaLR(optimizer, lr_lambda=lambda step: lambda_scheduler(step))
 
     trackio.init(
         project=cfg.trackio.project,
@@ -98,7 +115,7 @@ def main(cfg: DictConfig) -> None:
     )
     try:
         # L = len(dataloader)
-        limit = 1000
+        limit = cfg.optimizer.steps
         events = []
         lengths = []
         vram = []
@@ -147,6 +164,7 @@ def main(cfg: DictConfig) -> None:
                         batch_loss.backward()
                     with record_function("optimizing"):
                         optimizer.step()
+                        scheduler.step()
                         optimizer.zero_grad()
                     if cfg.device == "cuda":
                         end.record()
@@ -157,6 +175,13 @@ def main(cfg: DictConfig) -> None:
                         prof.step()
                     if i == limit:
                         break
+                    if i % 10 == 0:
+                        trackio.log({
+                            "train/loss": batch_loss.item(),
+                            "train/cross_entropy": cross_entropy.item(),
+                            "train/ratio_loss": routing_loss.item(),
+                        }, step=i)
+
         if cfg.device == "cuda":
             torch.cuda.synchronize()
             times = []
@@ -177,7 +202,7 @@ def main(cfg: DictConfig) -> None:
                 "train/loss": batch_loss.item(),
                 "train/cross_entropy": cross_entropy.item(),
                 "train/ratio_loss": routing_loss.item(),
-            }, step=i)
+            })
 
             # loss_value = batch_loss.item()
             # cross_entropy_value = cross_entropy.item()
@@ -204,23 +229,23 @@ def main(cfg: DictConfig) -> None:
         #     )
         #     print(f"Saved checkpoint to {checkpoint_path}")
 
-        # for i, batch in enumerate(test_dataloader):
-        #     sequences = batch["sequence"]
-        #     encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
-        #     padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
-        #     chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
-        #     input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
-        #     logits, p, b = model(input_ids)
-        #     logits = logits[:, :-1, :].transpose(-2, -1)
-        #     target = input_ids[..., 1:]
-        #     cross_entropy = ce_loss(logits, target)
-        #     cross_entropy_value = cross_entropy.item()
-        #     trackio.log(
-        #         {
-        #             "test/cross_entropy": cross_entropy_value,
-        #         },
-        #         step=i,
-        #     )
+        for i, batch in enumerate(test_dataloader):
+            sequences = batch["sequence"]
+            encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
+            padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
+            chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
+            input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
+            logits, p, b = model(input_ids)
+            logits = logits[:, :-1, :].transpose(-2, -1)
+            target = input_ids[..., 1:]
+            cross_entropy = ce_loss(logits, target)
+            cross_entropy_value = cross_entropy.item()
+            trackio.log(
+                {
+                    "test/cross_entropy": cross_entropy_value,
+                },
+                step=i,
+            )
 
 
     finally:
