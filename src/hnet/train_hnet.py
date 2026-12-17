@@ -4,6 +4,7 @@ import os
 from time import perf_counter
 from pathlib import Path
 
+from datasets.iterable_dataset import islice
 from hydra.core.hydra_config import HydraConfig
 import hydra
 import torch
@@ -52,7 +53,7 @@ for base, token in TOKENIZER.items():
 
 
 def tokenize(batch):
-    sequences = batch["sequence"]
+    sequences = batch["seq"]
 
     raw = np.frombuffer(
         "".join(sequences).encode("ascii"),
@@ -127,17 +128,20 @@ def profile_schedule(steps):
 
 @hydra.main(version_base="1.3", config_path="conf", config_name="hnet")
 def main(cfg: DictConfig) -> None:
+
+    torch.manual_seed(cfg.seed)
+
     load_dotenv(Path(get_original_cwd()) / ".env")
     device = torch.device(cfg.device)
     context_len = cfg.model.context_len
     train_set = load_dataset(
         cfg.data.name, split=cfg.data.train_split, token=os.getenv("HF_TOKEN") or None
-    )
+    ).filter(lambda seq: 'X' not in seq["seq"])
     train_set = train_set.map(tokenize, batched=True, remove_columns=train_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
 
     test_set = load_dataset(
         cfg.data.name, split=cfg.data.test_split, token=os.getenv("HF_TOKEN") or None
-    )
+    ).filter(lambda seq: 'X' not in seq["seq"])
     test_set = test_set.map(tokenize, batched=True, remove_columns=test_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
 
     dataloader = DataLoader(
@@ -340,7 +344,7 @@ def main(cfg: DictConfig) -> None:
             total_loss = 0.0
             total_tokens = 0
 
-            for batch in test_dataloader:
+            for batch in islice(test_dataloader, cfg.optimizer.test_steps):
                 ids = batch["input_ids"]
                 targets = torch.zeros_like(ids)
                 targets[:,:-1] = ids[:,1:]

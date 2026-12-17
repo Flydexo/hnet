@@ -13,6 +13,8 @@ model:
   context_len: 512
   window_size: 256
 
+seed: 0
+
 loss:
   compression_ratio: 3
   ratio_loss_coefficient: 0.03
