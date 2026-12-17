@@ -22,6 +22,37 @@ Trackio records the resolved configuration, parameter counts, and per-step
 training loss. H-Net also records cross-entropy and ratio loss separately.
 
 
+## Hugging Face Jobs
+
+Authenticate with `hf auth login` and use a writable [Hugging Face Storage
+Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
+`hf buckets create YOUR_NAMESPACE/hnet-runs --private` if needed.
+
+```sh
+./scripts/train_hf_job.sh --dry-run YOUR_NAMESPACE/hnet-runs
+./scripts/train_hf_job.sh YOUR_NAMESPACE/hnet-runs -- \
+  optimizer.lr=0.0003 model.n_layers=4 data.batch_size=1 \
+  'data.split="train[:100]"' trackio.run_name=hnet-a10g-test
+```
+
+The launcher uses the current Git commit and installs the dependencies from
+`uv.lock`. It defaults to `a10g-small` (one NVIDIA A10G) with a 10-minute
+timeout. Override these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
+Hydra overrides after the bucket name or the optional `--` separator.
+They take precedence over the launcher's training defaults. The job starts
+detached and prints the job ID and the command for downloading its outputs. The bucket stores `model.pt` and any local
+Trackio logs. Follow live output with `hf jobs logs --follow JOB_ID`. Set
+`HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
+
+The launcher sends the repository's `.env` as encrypted job secrets and uses its
+`TRACKIO_SERVER_URL` to send metrics to Trackio. Set `TRACKIO_WRITE_TOKEN` there
+if your server requires it. Exported values for `HF_TOKEN`, `TRACKIO_SERVER_URL`,
+and `TRACKIO_WRITE_TOKEN` are used when the file leaves those keys unset.
+Set `HNET_JOB_SECRETS_FILE` to use a different file. For a Trackio HTTP 403,
+check the job log for the Cloudflare Ray ID and match it against the
+server's security events to identify where the request was blocked.
+See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-training).
+
 ## TODO
 - [ ] profiling/optimizations
     - [ ] log flops
@@ -32,3 +63,4 @@ training loss. H-Net also records cross-entropy and ratio loss separately.
 - [ ] use scratch for dataset
 - [ ] full DNA run
 - [ ] arc agi 1 & 2
+- [ ] Muon & other optimizers

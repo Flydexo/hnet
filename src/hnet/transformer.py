@@ -1,119 +1,170 @@
 import torch
 from torch import nn
-import torch.nn.functional as F
-from datasets import load_dataset
 from functools import reduce
-from torch.utils.data import DataLoader
-from torch.nn.utils.rnn import pad_sequence
+
 
 class RoPE(nn.Module):
-    def __init__(self, d_hidden, context_len):
+    """Rotate adjacent Q/K pairs within each head, leaving V unchanged."""
+
+    def __init__(self, head_dim, context_len):
         super().__init__()
-        self.context_len = context_len
-        self.d_hidden = d_hidden
-        theta = 10000 ** (-torch.arange(0, self.d_hidden, 2) / self.d_hidden)
-        positions = torch.arange(0, self.context_len)
-        A = positions.unsqueeze(1) * theta.unsqueeze(0)
-        self.register_buffer(
-            "cos",
-             A.cos(),
-            persistent=False
-        )
-        self.register_buffer(
-            "sin",
-             A.sin(),
-            persistent=False
-        )
+        if head_dim % 2:
+            raise ValueError("RoPE requires an even head dimension")
+        freq = 10000.0 ** (-torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+        angles = torch.outer(torch.arange(context_len, dtype=torch.float32), freq)
+        self.register_buffer("cos", angles.cos(), persistent=False)
+        self.register_buffer("sin", angles.sin(), persistent=False)
 
-    def forward(self, x):
-        #B, H, T, D = x.shape
-        B, T, D = x.shape
-        x_even = x[...,::2]
-        x_odd = x[...,1::2]
+    def forward(self, qkv, cu_seqlens=None):
+        # Merge Q and K heads for one rotation over [B,T,2H,D] or [C,2H,D].
+        qk = qkv[..., :2, :, :].flatten(-3, -2)
+        if qkv.is_cuda:
+            # The Metal flash_attn shim does not expose the Triton submodule.
+            from flash_attn.layers.rotary import apply_rotary_emb
 
-        cos = self.cos[0:T,...]
-        sin = self.sin[0:T,...]
-        
-        re = x_even * cos - x_odd * sin
-        ro = x_even * sin + x_odd * cos
+            rotated = apply_rotary_emb(
+                qk, self.cos, self.sin, interleaved=True, inplace=False,
+                cu_seqlens=cu_seqlens, max_seqlen=self.cos.size(0),
+            )
+        else:
+            if cu_seqlens is None:
+                positions = slice(0, qk.size(1))
+            else:
+                # Subtract each sequence's packed start to reset its chunk positions.
+                starts = torch.repeat_interleave(
+                    cu_seqlens[:-1], cu_seqlens.diff(), output_size=qk.size(0)
+                )
+                positions = torch.arange(qk.size(0), device=qk.device) - starts
+            cos = self.cos[positions].unsqueeze(-2)
+            sin = self.sin[positions].unsqueeze(-2)
+            even, odd = qk[..., ::2], qk[..., 1::2]
+            rotated = torch.stack(
+                (even * cos - odd * sin, even * sin + odd * cos), dim=-1
+            ).flatten(-2).to(qkv.dtype)
 
-        return torch.stack((re, ro), dim=-1).flatten(start_dim=-2, end_dim=-1)
+        rotated = rotated.unflatten(-2, (2, qkv.size(-2)))
+        return torch.cat((rotated, qkv[..., 2:, :, :]), dim=-3)
+
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len):
+    def __init__(self, d_hidden, n_heads, context_len, window_size=128):
         super().__init__()
         self.n_heads = n_heads
-        self.d_hidden = d_hidden
-
-        self.register_buffer(
-            "causal_mask",
-             torch.ones(context_len, context_len, dtype=torch.bool).triu(diagonal=1),
-             persistent=False
-        )
+        self.d_head = d_hidden // n_heads
+        self.context_len = context_len
+        self.window_size = window_size
+        self.qkv = nn.Linear(d_hidden, 3 * d_hidden, bias=False)
+        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.rope = RoPE(self.d_head, context_len)
 
         assert d_hidden % n_heads == 0
+        assert self.d_head % 2 == 0
+        if window_size < 1:
+            raise ValueError("window_size must be positive")
 
-        self.mla = torch.nn.MultiheadAttention(d_hidden, n_heads, bias=False, batch_first=True)
+    def forward(self, x, cu=None):
+        from flash_attn import flash_attn_qkvpacked_func
 
-    def forward(self, x, mask=None):
-        length = x.shape[1]
-        attention_mask = self.causal_mask[:length, :length]
-        if mask is not None:
-            attention_mask = attention_mask | (mask == 0)
+        batch, length, channels = x.shape
+        assert length <= self.context_len
 
-        output, _ = self.mla(
-            x, x, x, attn_mask=attention_mask, need_weights=False, is_causal=mask is None
+        qkv = self.qkv(x).reshape(batch, length, 3, self.n_heads, self.d_head)
+
+        output = flash_attn_qkvpacked_func(
+            self.rope(qkv), causal=True, window_size=(self.window_size - 1, 0)
         )
-        return output
+
+        return self.w(output.reshape(batch, length, channels))
 
 class NormedAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128):
         super().__init__()
-        self.norm = nn.LayerNorm(d_hidden)
-        self.mla = MultiHeadAttention(d_hidden, n_heads, context_len)
+        self.norm = nn.RMSNorm(d_hidden)
+        if varlen:
+            self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len)
+        else:
+            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size)
 
-    def forward(self, x, mask):
+    def forward(self, x, cu=None):
         normed = self.norm(x)
-        return self.mla(normed, mask)
+        return self.mla(normed, cu)
 
 class NormedFFN(nn.Module):
     def __init__(self, d_hidden):
         super().__init__()
-        self.norm = nn.LayerNorm(d_hidden)
-        self.ffn = nn.Sequential(
-            nn.Linear(d_hidden, d_hidden),
-            nn.ReLU(),
-            nn.Linear(d_hidden, d_hidden)
-        )
+        self.norm = nn.RMSNorm(d_hidden)
+        self.ffn = SwiGLU(d_hidden)
 
-    def forward(self, x, mask):
+    def forward(self, x, cu):
         return self.ffn(self.norm(x))
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128):
         super().__init__()
         self.layers = nn.ModuleList([
-            NormedAttention(d_hidden, n_heads, context_len),
+            NormedAttention(d_hidden, n_heads, context_len, varlen, window_size),
             NormedFFN(d_hidden)
         ])
 
-    def forward(self, x, mask):
-        return reduce(lambda x, layer: layer(x, mask)+x, self.layers, x)
+    def forward(self, x, cu=None):
+        return reduce(lambda x, layer: layer(x, cu)+x, self.layers, x)
+
+class VariableLengthMultiHeadAttention(nn.Module):
+    def __init__(self, d_hidden, n_heads, context_len):
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_hidden = d_hidden
+        self.qkv = nn.Linear(d_hidden, 3*d_hidden, bias=False)
+        self.w = nn.Linear(d_hidden, d_hidden, bias=False)
+        self.d_head = d_hidden // n_heads
+        self.context_len = context_len
+        self.rope = RoPE(self.d_head, context_len)
+
+        assert d_hidden % n_heads == 0
+        assert self.d_head % 2 == 0
+
+
+    def forward(self, x, cu):
+        from flash_attn import flash_attn_varlen_qkvpacked_func
+
+        C, D = x.shape # total chunks, d_hidden
+
+        qkv = self.qkv(x).reshape(-1, 3, self.n_heads, self.d_head)
+        output = flash_attn_varlen_qkvpacked_func(
+            self.rope(qkv, cu_seqlens=cu), cu, self.context_len, causal=True
+        )
+
+        return self.w(output.reshape(C, D))
 
 class Transformer(nn.Module):
-    def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len):
+    def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False, window_size=128):
         super().__init__()
         self.embedding = nn.Embedding(dict_size, d_hidden)
-        self.rope = RoPE(d_hidden, context_len)
-        self.layers = nn.ModuleList([TransformerBlock(d_hidden, n_heads, context_len)  for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(d_hidden)
+        self.layers = nn.ModuleList(
+            TransformerBlock(d_hidden, n_heads, context_len, varlen, window_size)
+            for _ in range(n_layers)
+        )
+        self.norm = nn.RMSNorm(d_hidden)
+        self.varlen = varlen
+        self.lm_head = nn.Linear(d_hidden, dict_size,bias=False)
 
-    def compute_hidden_layer(self, x, mask=None, embed=True):
+    def compute_hidden_layer(self, x, embed=True, cu=None):
         if embed:
             x = self.embedding(x)
-        x = self.rope(x)
-        output  = reduce(lambda x, layer: layer(x, mask), self.layers, x)
+        output  = reduce(lambda x, layer: layer(x, cu), self.layers, x)
         return self.norm(output)
 
-    def forward(self, x, mask=None, embed=True):
-        return self.compute_hidden_layer(x, mask, embed)@self.embedding.weight.T
+    def forward(self, x, embed=True, cu=None):
+        return self.lm_head(self.compute_hidden_layer(x, embed, cu))
+
+class SwiGLU(nn.Module):
+    def __init__(self, d_hidden):
+        super().__init__()
+        self.silu = nn.SiLU()
+        h = (8*d_hidden)//3
+        self.w = nn.Linear(d_hidden, h, bias=False)
+        self.v = nn.Linear(d_hidden, h, bias=False)
+        self.w2 = nn.Linear(h, d_hidden, bias=False)
+
+    def forward(self,x):
+        return self.w2(self.silu(self.w(x))*self.v(x))

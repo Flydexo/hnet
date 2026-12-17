@@ -11,12 +11,17 @@ model:
   n_layers: 8
   n_heads: 8
   context_len: 512
+  window_size: 256
+
+seed: 0
 
 loss:
   compression_ratio: 3
   ratio_loss_coefficient: 0.03
 
 trackio:
-  run_name: hnet
+  project: hnet
+  run_name: chunked-ema
 
 checkpoint_path: null
+trace_path: null
