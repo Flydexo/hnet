@@ -7,7 +7,7 @@ Usage: scripts/train_hf_job.sh [--dry-run] <namespace>/<bucket> [--] [Hydra over
        scripts/train_hf_job.sh [--dry-run] --build-wheel <namespace>/<bucket>
 
 Launch H-Net training on Hugging Face Jobs from the current Git commit.
-Pass --build-wheel to populate the bucket's FlashSigmoid cache on a CPU-only job.
+Pass --build-wheel to populate the bucket's FlashAttention-2 cache on a CPU-only job.
 The bucket must exist and be writable. The script uploads the source snapshot
 and sets the output paths for the run's checkpoint, profiler trace, and local
 Trackio logs under hnet-runs/.
@@ -47,6 +47,9 @@ fi
 
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
+if ! git diff --quiet "$revision" -- src/hnet/conf src/hnet/*.py scripts pyproject.toml uv.lock; then
+    printf 'Warning: local changes are excluded. This job uses committed revision %s.\n' "$revision" >&2
+fi
 if [[ "$mode" == build-wheel ]]; then
     if [[ $# -ne 0 ]]; then
         usage >&2
@@ -111,15 +114,15 @@ curl --fail --silent --show-error --location \
     "https://github.com/astral-sh/uv/releases/download/0.13.13/uv-$(uname -m)-unknown-linux-gnu.tar.gz" | \
     tar -xz --strip-components=1 -C /usr/local/bin --wildcards "*/uv"
 uv sync --locked --no-dev
-cache_root=/hnet-bucket/hnet-cache/flash-sigmoid
+cache_root=/hnet-bucket/hnet-cache/flash-attn
 if [[ "$mode" == build-wheel ]]; then
-    HNET_REQUIRE_WHEEL_CACHE=1 bash scripts/install_flash_sigmoid.sh "$cache_root"
+    HNET_REQUIRE_WHEEL_CACHE=1 bash scripts/install_flash_attn.sh "$cache_root"
     exit 0
 fi
 export TRACKIO_DIR="$PWD/trackio"
 mkdir -p "$TRACKIO_DIR"
 trap 'cp -R "$TRACKIO_DIR" "$artifact_dir/"' EXIT
-bash scripts/install_flash_sigmoid.sh "$cache_root"
+bash scripts/install_flash_attn.sh "$cache_root"
 uv run --no-sync python -c '
 import os
 from urllib.parse import urljoin
@@ -177,7 +180,7 @@ loss = logits.float().square().mean()
 loss.backward()
 if not torch.isfinite(loss) or not torch.isfinite(model.encoder_sequence_model.layers[0].layers[0].mla.qkv.weight.grad).all():
     raise SystemExit("H-Net CUDA smoke test produced nonfinite values.")
-print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA | FlashSigmoid")
+print(f"{torch.cuda.get_device_name()} | PyTorch {torch.__version__} | CUDA {torch.version.cuda} | Triton EMA | FlashAttention-2")
 '
 uv run --no-sync python -m hnet.train_hnet "trackio.run_name=$run_id" \
     device=cuda "checkpoint_path=$artifact_dir/model.pt" \
@@ -186,7 +189,7 @@ REMOTE
 )
 
 git archive --format=tar.gz "$revision" -- \
-    .python-version README.md pyproject.toml uv.lock scripts/install_flash_sigmoid.sh \
+    .python-version README.md pyproject.toml uv.lock scripts/install_flash_attn.sh \
     src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/hnet.py src/hnet/ema_kernels.py \
     src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
     > "$bundle_dir/source.tar.gz"
@@ -201,7 +204,7 @@ fi
 
 hf buckets cp "$bundle_dir/source.tar.gz" "$bucket_uri/$run_path/source.tar.gz"
 if [[ "$mode" == build-wheel ]]; then
-    printf 'Wheel cache: %s/hnet-cache/flash-sigmoid\n' "$bucket_uri"
+    printf 'Wheel cache: %s/hnet-cache/flash-attn\n' "$bucket_uri"
 else
     printf 'Artifacts will be available at %s/%s\n' "$bucket_uri" "$run_path"
     printf 'Download command: hf buckets sync %q %q\n' "$bucket_uri/$run_path" "./outputs/$run_id"

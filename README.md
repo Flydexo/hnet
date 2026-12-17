@@ -6,21 +6,22 @@ From the repository root, install the dependencies with `uv sync` and copy
 separate write token, set `TRACKIO_WRITE_TOKEN` in the same file. Leave the URL
 unset to log locally.
 
-Run either training script with Hydra overrides as needed.
+Run H-Net with Hydra overrides as needed.
 
 ```sh
-uv run python -m hnet.train_transformer optimizer.lr=0.001 trackio.run_name=transformer-baseline
 uv run python -m hnet.train_hnet model.n_layers=8 trackio.project=hnet trackio.run_name=hnet-baseline
 ```
 
-Pass `--cfg job` to print the full configuration. The defaults use Apple MPS
-and one pass over the training split. Set `device=cpu` or `device=cuda` to use
-another device. The notebook's batching expects fixed-length sequences whose
-length is divisible by `model.context_len`.
+Pass `--cfg job` to print the full configuration. Use MPS on Apple Silicon.
+For NVIDIA GPUs, install FlashAttention-2 as described below and run
+`uv run --no-sync python -m hnet.train_hnet device=cuda`. Sequences must have
+equal length divisible by `model.context_len`.
 
-Trackio records the resolved configuration and parameter counts. H-Net's CUDA
-run also records throughput, peak VRAM, and the final batch's loss components.
-
+The trainer saves `model.pt` before evaluation in the Hydra run directory.
+Set `checkpoint_path` to override it. The file includes model, optimizer and
+scheduler states, completed steps and resolved configuration. Enable
+`profiling.enabled=true` to write `trace.json` there or set `trace_path`.
+Trackio records the attention backend, loss components and routing statistics.
 
 ## Hugging Face Jobs
 
@@ -32,12 +33,12 @@ Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
 ./scripts/train_hf_job.sh --dry-run YOUR_NAMESPACE/hnet-runs
 ./scripts/train_hf_job.sh YOUR_NAMESPACE/hnet-runs -- \
   optimizer.lr=0.0003 model.n_layers=4 data.batch_size=1 \
-  'data.split="train[:100]"' trackio.run_name=hnet-a10g-test
+  'data.train_split="train[:100]"' trackio.run_name=hnet-a10g-test
 ```
 
 The launcher packages the current Git commit, installs dependencies from
 `uv.lock`, and checks H-Net's CUDA forward and backward passes before training.
-It reuses a compatible FlashSigmoid wheel under `hnet-cache/flash-sigmoid/`
+It reuses a compatible FlashAttention-2 wheel under `hnet-cache/flash-attn/`
 in the same bucket. On a cache miss, it builds the wheel with CUDA 13.2 and
 saves it for later jobs. It defaults to `a10g-small` (one NVIDIA
 A10G) with a 60-minute timeout to cover the source build and training. Override
@@ -55,7 +56,7 @@ timeout. Override these with `HNET_BUILD_JOB_FLAVOR`, `HNET_BUILD_MAX_JOBS`,
 and `HNET_JOB_TIMEOUT`. Use the same bucket for the GPU run.
 
 On a Linux machine with a matching NVIDIA CUDA toolkit and C++ compiler, run
-`uv sync --locked` followed by `scripts/install_flash_sigmoid.sh` to install the
+`uv sync --locked` followed by `scripts/install_flash_attn.sh` to install the
 same extension into the local project environment.
 
 The launcher sends the repository's `.env` as encrypted job secrets and uses its

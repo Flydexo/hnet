@@ -3,22 +3,19 @@
 import os
 from pathlib import Path
 
+from hydra.core.hydra_config import HydraConfig
 import hydra
-from sympy.printing.codeprinter import Lambda
 import torch
-from torch.optim import lr_scheduler
 import trackio
 from datasets import load_dataset
 from dotenv import load_dotenv
 from hydra.utils import get_original_cwd
 from omegaconf import DictConfig, OmegaConf
 from torch import nn
-from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
-from hnet.ema_kernels import decoder_ema, ema_backend
-from hnet.transformer import Transformer
-from torch.profiler import profile, ProfilerActivity, record_function
+from hnet.ema_kernels import ema_backend
+from torch.profiler import ProfilerActivity, record_function
 from contextlib import contextmanager
 from hnet.hnet import HNet
 from torch.optim.lr_scheduler import LambdaLR
@@ -79,6 +76,21 @@ def ratio_loss(probabilities, boundaries, compression_ratio):
     return loss.mean()
 
 
+def artifact_path(configured, filename):
+    if configured:
+        return Path(get_original_cwd()) / configured
+    return Path(HydraConfig.get().runtime.output_dir) / filename
+
+
+def profile_schedule(steps):
+    # Reserve the active steps first, even for one-step smoke tests.
+    active = min(2, steps)
+    warmup = min(3, steps - active)
+    return torch.profiler.schedule(
+        wait=min(100, steps - warmup - active), warmup=warmup, active=active, repeat=1
+    )
+
+
 @hydra.main(version_base="1.3", config_path="conf", config_name="hnet")
 def main(cfg: DictConfig) -> None:
     load_dotenv(Path(get_original_cwd()) / ".env")
@@ -104,6 +116,7 @@ def main(cfg: DictConfig) -> None:
 
     model = HNet(**cfg.model).to(device)
 
+    base_model = model
     if cfg.compilation.enabled:
         model = torch.compile(
             model,
@@ -127,106 +140,124 @@ def main(cfg: DictConfig) -> None:
     ce_loss = nn.CrossEntropyLoss(ignore_index=TOKENIZER["<pad>"])
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    def lambda_scheduler(step):
-        if step < cfg.optimizer.warmup_steps:
-            return step/cfg.optimizer.warmup_steps
-        elif step < (1-cfg.optimizer.lr_decay)*cfg.optimizer.steps:
-            return 1.0
-        else:
-            return 1.0-math.sqrt((cfg.optimizer.steps-step)/(cfg.optimizer.lr_decay*cfg.optimizer.steps))
 
-    scheduler = LambdaLR(optimizer, lr_lambda=lambda step: lambda_scheduler(step))
+    limit = cfg.optimizer.steps
+    if limit < 1 or len(dataloader) == 0:
+        raise ValueError("Training requires a positive update count and a nonempty dataset")
+    warmup = int(cfg.optimizer.warmup * limit)
+    decay = int(cfg.optimizer.lr_decay * limit)
+    if min(cfg.optimizer.warmup, cfg.optimizer.lr_decay) < 0 or cfg.optimizer.warmup + cfg.optimizer.lr_decay > 1:
+        raise ValueError("Warmup and decay fractions must be nonnegative and sum to at most one")
+
+    def lambda_scheduler(step):
+        if step >= limit:
+            return 0.0
+        if step < warmup:
+            return (step + 1) / warmup
+        if step < limit - decay:
+            return 1.0
+        return 1.0 - math.sqrt((step - (limit - decay)) / decay)
+
+    scheduler = LambdaLR(optimizer, lr_lambda=lambda_scheduler)
 
     trackio.init(
         project=cfg.trackio.project,
         name=cfg.trackio.run_name,
-        server_url=os.getenv("TRACKIO_SERVER_URL"),
+        server_url=os.getenv("TRACKIO_SERVER_URL") or None,
         config={
             **OmegaConf.to_container(cfg, resolve=True),
             "ema_backend": ema_backend(device),
-            "sequence_attention_backend": "flash_sigmoid" if device.type == "cuda" else "torch",
+            "sequence_attention_backend": "metal_flash_attn" if device.type == "mps" else "flash_attn",
             "total_params": total_params,
             "trainable_params": trainable_params,
         },
     )
     try:
-        # L = len(dataloader)
-        limit = cfg.optimizer.steps
         events = []
         lengths = []
         vram = []
 
         def save_trace(prof):
-            trace_path = Path(get_original_cwd()) / cfg.trace_path
+            trace_path = artifact_path(cfg.trace_path, "trace.json")
             trace_path.parent.mkdir(parents=True, exist_ok=True)
             prof.export_chrome_trace(str(trace_path))
             print(f"Saved trace to {trace_path}")
 
-        schedule = torch.profiler.schedule(
-            wait=100,
-            warmup=3,
-            active=2,
-            repeat=1,
-        )
+        activities = [ProfilerActivity.CPU]
+        if device.type == "cuda":
+            activities.append(ProfilerActivity.CUDA)
         with maybe_profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+            activities=activities,
             record_shapes=True,
             profile_memory=True,
-            schedule=schedule,
+            schedule=profile_schedule(limit) if cfg.profiling.enabled else None,
             on_trace_ready=save_trace,
-            enabled=cfg.profiling.enabled
+            enabled=cfg.profiling.enabled,
         ) as prof:
             with record_function("training_loop"):
-                for i, batch in enumerate(dataloader):
-                    if cfg.device == "cuda":
-                        start = torch.cuda.Event(enable_timing=True)
-                        end = torch.cuda.Event(enable_timing=True)
-                        start.record()
-                    with record_function("loading & transforming batch"):
-                        sequences = batch["sequence"]
-                        #encoded_sequences = [torch.tensor([TOKENIZER[c] for c in seq]) for seq in sequences]
-                        #padded = pad_sequence(encoded_sequences, batch_first=True, padding_value=0)
-                        #chunks_in_batch = len(sequences) * (encoded_sequences[0].shape[-1] // context_len)
-                        #input_ids = padded.view(chunks_in_batch, -1)[..., :context_len].to(device)
-                        #
-                        ids = batch["input_ids"].to(device, dtype=torch.long, non_blocking=True)
-                    with torch.autocast("cuda", torch.bfloat16):
-                        targets = torch.zeros_like(ids)
-                        targets[:, :-1] = ids[:, 1:]
+                step = 0
+                while step < limit:
+                    for batch in dataloader:
+                        if device.type == "cuda":
+                            start = torch.cuda.Event(enable_timing=True)
+                            end = torch.cuda.Event(enable_timing=True)
+                            start.record()
+                        with record_function("loading & transforming batch"):
+                            ids = batch["input_ids"].to(device, dtype=torch.long, non_blocking=True)
+                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                            targets = torch.zeros_like(ids)
+                            targets[:, :-1] = ids[:, 1:]
 
-                        input_ids = ids.view(-1, context_len)
-                        targets = targets.view(-1, context_len)
+                            input_ids = ids.view(-1, context_len)
+                            targets = targets.view(-1, context_len)
 
-                        with record_function("model forward"):
-                            logits, p, b = model(input_ids)
-                        logits = logits[:, :-1, :].transpose(-2, -1)
-                        cross_entropy = ce_loss(logits, targets)
-                        routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
-                        batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
-                    with record_function("backward"):
-                        batch_loss.backward()
-                    with record_function("optimizing"):
-                        clip_grad_norm_(model.parameters(), max_norm=1.0)
-                        optimizer.step()
-                        scheduler.step()
-                        optimizer.zero_grad()
-                    if cfg.device == "cuda":
-                        end.record()
-                        events.append((start, end))
-                        lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
-                        vram.append(torch.cuda.max_memory_allocated())
-                    if cfg.profiling.enabled:
-                        prof.step()
-                    if i == limit:
-                        break
-                    if i % 10 == 0:
-                        trackio.log({
-                            "train/loss": batch_loss.item(),
-                            "train/cross_entropy": cross_entropy.item(),
-                            "train/ratio_loss": routing_loss.item(),
-                        }, step=i)
+                            with record_function("model forward"):
+                                logits, p, b = model(input_ids)
+                            logits = logits.transpose(-2, -1)
+                            cross_entropy = ce_loss(logits, targets)
+                            routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
+                            batch_loss = cross_entropy + cfg.loss.ratio_loss_coefficient*routing_loss
+                        with record_function("backward"):
+                            batch_loss.backward()
+                        with record_function("optimizing"):
+                            clip_grad_norm_(model.parameters(), max_norm=1.0)
+                            used_lr = optimizer.param_groups[0]["lr"]
+                            optimizer.step()
+                            scheduler.step()
+                            optimizer.zero_grad()
+                        step += 1
+                        if device.type == "cuda":
+                            end.record()
+                            events.append((start, end))
+                            lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
+                            vram.append(torch.cuda.max_memory_allocated())
+                        if cfg.profiling.enabled:
+                            prof.step()
+                        if step == 1 or step % 10 == 0 or step == limit:
+                            trackio.log({
+                                "train/loss": batch_loss.item(),
+                                "train/cross_entropy": cross_entropy.item(),
+                                "train/ratio_loss": routing_loss.item(),
+                                "train/lr": used_lr,
+                                "routing/boundary_fraction": b.float().mean().item(),
+                                "routing/forced_only_fraction": (b.sum(1) == 1).float().mean().item(),
+                            }, step=step)
+                        if step == limit:
+                            break
 
-        if cfg.device == "cuda":
+        checkpoint = artifact_path(cfg.checkpoint_path, "model.pt")
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({
+            "model": base_model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "step": step,
+            "model_config": OmegaConf.to_container(cfg.model, resolve=True),
+            "config": OmegaConf.to_container(cfg, resolve=True),
+        }, checkpoint)
+        print(f"Saved checkpoint to {checkpoint}")
+
+        if device.type == "cuda":
             torch.cuda.synchronize()
             times = []
             for (start,end) in events:
@@ -243,50 +274,34 @@ def main(cfg: DictConfig) -> None:
             trackio.log({
                 "train/tokens_per_second": tokens_per_second,
                 "train/peak_vram_mb": peak_vram_mb,
-                "train/loss": batch_loss.item(),
-                "train/cross_entropy": cross_entropy.item(),
-                "train/ratio_loss": routing_loss.item(),
-            })
+            }, step=step)
 
-            # loss_value = batch_loss.item()
-            # cross_entropy_value = cross_entropy.item()
-            # trackio.log(
-            #     {
-            #         "train/loss": loss_value,
-            #         "train/cross_entropy": cross_entropy_value,
-            #         "train/ratio_loss": routing_loss.item(),
-            #     },
-            #     step=i,
-            # )
+        model.eval()
+        with torch.inference_mode():
+            total_loss = 0.0
+            total_tokens = 0
 
-            # print(loss_value, cross_entropy_value, f"{i / L * 100}%")
+            for batch in test_dataloader:
+                ids = batch["input_ids"]
+                targets = torch.zeros_like(ids)
+                targets[:,:-1] = ids[:,1:]
+                input_ids = ids.view(-1, context_len).to(device)
+                targets = targets.view(-1, context_len).to(device)
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    logits, p, b = model(input_ids)
+                    cross_entropy = nn.functional.cross_entropy(
+                        logits.transpose(1, 2), targets, ignore_index=ce_loss.ignore_index, reduction="sum"
+                    )
+                cross_entropy_value = cross_entropy.item()
 
-        # if cfg.checkpoint_path is not None:
-        #     checkpoint_path = Path(get_original_cwd()) / cfg.checkpoint_path
-        #     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        #     torch.save(
-        #         {
-        #             "model": model.state_dict(),
-        #             "model_config": OmegaConf.to_container(cfg.model, resolve=True),
-        #         },
-        #         checkpoint_path,
-        #     )
-        #     print(f"Saved checkpoint to {checkpoint_path}")
+                total_loss += cross_entropy_value
+                total_tokens += (targets != 0).sum().item()
 
-        for i, batch in enumerate(test_dataloader):
-            ids = batch["input_ids"]
-            targets = torch.zeros_like(ids)
-            targets[:,:-1] = ids[:,1:]
-            input_ids = ids.view(-1, context_len).to(device)
-            targets = targets.view(-1, context_len).to(device)
-            logits, p, b = model(input_ids)
-            cross_entropy = ce_loss(logits.transpose(1, 2), targets)
-            cross_entropy_value = cross_entropy.item()
             trackio.log(
                 {
-                    "test/cross_entropy": cross_entropy_value,
+                    "test/cross_entropy": total_loss/total_tokens,
                 },
-                step=i,
+                step=step,
             )
 
 

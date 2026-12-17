@@ -3,8 +3,8 @@ device: mps
 optimizer:
   lr: 0.001
   lr_decay: 0.2
-  warmup_steps: 100
-  steps: 1000
+  warmup: 0.1
+  steps: 1
   beta1: 0.9
   beta2: 0.95
 
@@ -14,7 +14,8 @@ data:
   test_split: train
   shuffle_seed: 42
   batch_size: 1
-  num_workers: 1
+  num_workers: 4
+  num_proc: 4
 
 profiling:
   enabled: false
