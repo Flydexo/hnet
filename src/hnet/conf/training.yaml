@@ -23,7 +23,7 @@ profiling:
   enabled: true
 
 compilation:
-  mode: "max-autotune"
+  mode: "default"
   backend: "inductor"
   fullgraph: false
   dynamic: true
