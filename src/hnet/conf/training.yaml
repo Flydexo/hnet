@@ -4,8 +4,8 @@ optimizer:
   lr: 0.001
   lr_decay: 0.2
   warmup: 0.1
-  steps: 1000
-  test_steps: 100
+  steps: 100
+  test_steps: 1
   beta1: 0.9
   beta2: 0.95
 
@@ -19,12 +19,12 @@ data:
   num_proc: 4
 
 profiling:
-  peak_tflops: null
-  enabled: false
+  peak_tflops: 70
+  enabled: true
 
 compilation:
   mode: "max-autotune"
   backend: "inductor"
   fullgraph: false
   dynamic: true
-  enabled: true
+  enabled: false
