@@ -1,7 +1,7 @@
 device: cuda
 
 optimizer:
-  lr: 0.001
+  lr: 0.005
   lr_decay: 0.2
   warmup: 0.1
   steps: 1000
@@ -14,7 +14,7 @@ data:
   train_split: train
   test_split: test
   shuffle_seed: 0
-  batch_size: 1
+  batch_size: 32
   num_workers: 4
   num_proc: 4
 
