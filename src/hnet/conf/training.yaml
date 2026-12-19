@@ -10,6 +10,7 @@ optimizer:
   test_steps: 100
   beta1: 0.9
   beta2: 0.95
+  weight_decay: 0.05
 
 data:
   name: yourui/hg38
@@ -21,6 +22,10 @@ data:
   batch_size: 32
   num_workers: 4
   num_proc: 4
+
+mup:
+  enabled: true
+  attention_numerator: 1.0
 
 profiling:
   peak_tflops: 70
