@@ -47,7 +47,7 @@ class RoPE(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, window_size=128, *, use_mup=False):
+    def __init__(self, d_hidden, n_heads, context_len, window_size=128, *, use_mup=False, mup_attention_numerator=1.0):
         super().__init__()
         self.n_heads = n_heads
         self.d_head = d_hidden // n_heads
@@ -59,7 +59,7 @@ class MultiHeadAttention(nn.Module):
 
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
-        self.softmax_scale = 1 / self.d_head if use_mup else None
+        self.softmax_scale = mup_attention_numerator / self.d_head if use_mup else None
         if window_size < 1:
             raise ValueError("window_size must be positive")
 
@@ -79,13 +79,13 @@ class MultiHeadAttention(nn.Module):
         return self.w(output.reshape(batch, length, channels))
 
 class NormedAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False, mup_attention_numerator=1.0):
         super().__init__()
         self.norm = nn.RMSNorm(d_hidden)
         if varlen:
-            self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len, use_mup=use_mup)
+            self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len, use_mup=use_mup, mup_attention_numerator=mup_attention_numerator)
         else:
-            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size, use_mup=use_mup)
+            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size, use_mup=use_mup, mup_attention_numerator=mup_attention_numerator)
 
     def forward(self, x, cu=None):
         normed = self.norm(x)
@@ -101,10 +101,10 @@ class NormedFFN(nn.Module):
         return self.ffn(self.norm(x))
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False, mup_attention_numerator=1.0):
         super().__init__()
         self.layers = nn.ModuleList([
-            NormedAttention(d_hidden, n_heads, context_len, varlen, window_size, use_mup=use_mup),
+            NormedAttention(d_hidden, n_heads, context_len, varlen, window_size, use_mup=use_mup, mup_attention_numerator=mup_attention_numerator),
             NormedFFN(d_hidden)
         ])
 
@@ -112,7 +112,7 @@ class TransformerBlock(nn.Module):
         return reduce(lambda x, layer: layer(x, cu)+x, self.layers, x)
 
 class VariableLengthMultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, *, use_mup=False):
+    def __init__(self, d_hidden, n_heads, context_len, *, use_mup=False, mup_attention_numerator=1.0):
         super().__init__()
         self.n_heads = n_heads
         self.d_hidden = d_hidden
@@ -124,7 +124,7 @@ class VariableLengthMultiHeadAttention(nn.Module):
 
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
-        self.softmax_scale = 1 / self.d_head if use_mup else None
+        self.softmax_scale = mup_attention_numerator / self.d_head if use_mup else None
 
 
     def forward(self, x, cu):
@@ -142,12 +142,12 @@ class VariableLengthMultiHeadAttention(nn.Module):
 
 class Transformer(nn.Module):
     def __init__(
-        self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False,
+        self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False, mup_attention_numerator=1.0,
     ):
         super().__init__()
         self.embedding = nn.Embedding(dict_size, d_hidden)
         self.layers = nn.ModuleList(
-            TransformerBlock(d_hidden, n_heads, context_len, varlen, window_size, use_mup=use_mup)
+            TransformerBlock(d_hidden, n_heads, context_len, varlen, window_size, use_mup=use_mup, mup_attention_numerator=mup_attention_numerator)
             for _ in range(n_layers)
         )
         self.norm = nn.RMSNorm(d_hidden)

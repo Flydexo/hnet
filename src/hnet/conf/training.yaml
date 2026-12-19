@@ -24,6 +24,7 @@ data:
 
 mup:
   enabled: true
+  attention_numerator: 1.0
 
 profiling:
   peak_tflops: 70

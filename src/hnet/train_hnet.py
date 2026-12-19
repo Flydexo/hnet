@@ -147,7 +147,11 @@ def main(cfg: DictConfig) -> None:
     load_dotenv(Path(get_original_cwd()) / ".env")
     device = torch.device(cfg.device)
     context_len = cfg.model.context_len
-    use_mup = cfg.get("mup", {}).get("enabled", False)
+    mup_config = cfg.get("mup", {})
+    use_mup = mup_config.get("enabled", False)
+    attention_numerator = mup_config.get("attention_numerator", 1.0)
+    if use_mup and (not math.isfinite(attention_numerator) or attention_numerator <= 0):
+        raise ValueError("mup.attention_numerator must be finite and positive")
     start_step = 0
     start_tokens = 0
     resume = None
@@ -165,6 +169,8 @@ def main(cfg: DictConfig) -> None:
         original_mup = original.get("mup", {})
         if original_mup.get("enabled", False) != use_mup:
             raise ValueError("Resume requires matching parameterization (mup.enabled)")
+        if use_mup and original_mup.get("attention_numerator", 1.0) != attention_numerator:
+            raise ValueError("Resume requires matching μP attention scaling")
         if use_mup and any(
             original_mup.get("base", {}).get(key) != cfg.mup.base[key]
             for key in ("ed_hidden", "d_hidden")
@@ -204,7 +210,9 @@ def main(cfg: DictConfig) -> None:
         test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size, pin_memory=device.type =="cuda"
     )
 
-    model = HNet(**cfg.model, use_mup=use_mup).to(device)
+    model = HNet(
+        **cfg.model, use_mup=use_mup, mup_attention_numerator=attention_numerator
+    ).to(device)
     if use_mup:
         # Match the target's parameter names at any depth. Only vary width
         # between the shape references so vocabulary size stays finite.
