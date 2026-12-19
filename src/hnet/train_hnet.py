@@ -146,14 +146,43 @@ def main(cfg: DictConfig) -> None:
     load_dotenv(Path(get_original_cwd()) / ".env")
     device = torch.device(cfg.device)
     context_len = cfg.model.context_len
+    start_step = 0
+    start_tokens = 0
+    resume = None
+    if cfg.get("resume_pre_decay"):
+        # This source job consumed the filtered rows in order. Exclude all
+        # branches, including the final decay after the saved checkpoint.
+        resume = torch.load(cfg.resume_pre_decay, map_location="cpu", weights_only=True)
+        start_step = resume["step"]
+        start_tokens = resume["model_tokens"]
+        original = resume["config"]
+        if cfg.optimizer.ablation_interval or not 0 < start_step < cfg.optimizer.steps:
+            raise ValueError("Resume requires one longer, unbranched schedule")
+        if resume["scheduler"]["last_epoch"] != start_step or resume["model_config"] != cfg.model:
+            raise ValueError("Checkpoint step or model mismatch")
+        if any(original["data"][k] != cfg.data[k] for k in ("name", "train_split", "batch_size")):
+            raise ValueError("Resume requires the original training split and batch size")
+        if any(original["optimizer"][k] != cfg.optimizer[k] for k in ("lr", "beta1", "beta2")):
+            raise ValueError("Resume requires matching AdamW settings")
+        if cfg.data.skip_filtered_prefix < resume["updates"] * cfg.data.batch_size:
+            raise ValueError("Excluded prefix is shorter than the source job at checkpoint")
+
     train_set = load_dataset(
-        cfg.data.name, split=cfg.data.train_split, token=os.getenv("HF_TOKEN") or None
+        cfg.data.name, split=cfg.data.train_split, revision=cfg.data.get("revision"), token=os.getenv("HF_TOKEN") or None
     ).filter(lambda seq: 'X' not in seq["seq"])
+    skip = cfg.data.get("skip_filtered_prefix", 0)
+    if resume is not None:
+        required = (cfg.optimizer.steps - start_step) * cfg.data.batch_size
+        if len(train_set) - skip < required:
+            raise ValueError(f"Need {required} fresh rows after excluding {skip}")
+        print(f"Excluding {skip} filtered rows before shuffle; using {required} of {len(train_set) - skip}")
+    if skip:
+        train_set = train_set.select(range(skip, len(train_set)))
     train_set = train_set.map(tokenize, batched=True, remove_columns=train_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
     train_set = train_set.shuffle(seed=cfg.data.shuffle_seed)
 
     test_set = load_dataset(
-        cfg.data.name, split=cfg.data.test_split, token=os.getenv("HF_TOKEN") or None
+        cfg.data.name, split=cfg.data.test_split, revision=cfg.data.get("revision"), token=os.getenv("HF_TOKEN") or None
     ).filter(lambda seq: 'X' not in seq["seq"])
     test_set = test_set.map(tokenize, batched=True, remove_columns=test_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
 
@@ -191,6 +220,14 @@ def main(cfg: DictConfig) -> None:
     optimizer = torch.optim.AdamW(optim_groups, lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
 
 
+    if resume is not None:
+        base_model.load_state_dict(resume["model"])
+        optimizer.load_state_dict(resume["optimizer"])
+        torch.set_rng_state(resume["cpu_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(resume["cuda_rng"], device)
+        del resume
+
     # Track the live parameter groups even when both stages share a schedule.
     groups = {id(param): group for group in optimizer.param_groups for param in group["params"]}
     outer_group = groups[id(base_model.encoder_sequence_model.norm.weight)]
@@ -226,7 +263,11 @@ def main(cfg: DictConfig) -> None:
             return 1.0
         return 1.0 - math.sqrt((step - (endpoint - decay)) / decay)
 
-    scheduler = LambdaLR(optimizer, lr_lambda=lambda_scheduler)
+    # Rebuild the schedule for the new horizon. LambdaLR advances once in
+    # its constructor, so the first resumed step uses lambda(start_step).
+    scheduler = LambdaLR(optimizer, lr_lambda=lambda_scheduler, last_epoch=start_step - 1)
+    if start_step:
+        print(f"Resumed step {start_step} at LR {outer_group['lr']}; decay after {limit - decay}")
 
     estimate = ModelFlops(base_model, cfg.model) if cfg.profiling.enabled else None
     peak = peak_tflops(device, cfg.profiling.peak_tflops) if estimate else None
@@ -311,17 +352,17 @@ def main(cfg: DictConfig) -> None:
             enabled=cfg.profiling.enabled,
         ) as prof:
             with record_function("training_loop"):
-                step = 0
-                updates = 0
+                step = start_step
+                updates = start_step
                 bases_seen = 0
-                model_bases = 0
+                model_bases = start_tokens
                 snapshot = None
                 interval_bases = 0
                 interval_flops = 0
                 interval_start = synchronized_time(device)
                 while step < limit:
                     for batch in dataloader:
-                        log_step = step == 0 or (step + 1) % 10 == 0 or step + 1 == limit
+                        log_step = step == start_step or (step + 1) % 10 == 0 or step + 1 == limit
                         metrics = {} if log_step else None
                         bases = batch["input_ids"].numel()
                         interval_bases += bases
@@ -437,11 +478,11 @@ def main(cfg: DictConfig) -> None:
                                 interval_start = synchronized_time(device)
                         if step == limit:
                             break
-                    if interval and step < limit:
+                    if (interval or start_step) and step < limit:
                         raise RuntimeError("Training data exhausted; refusing to reuse rows")
 
         if not interval:
-            torch.save(state(step), checkpoint)
+            torch.save({**state(step), "model_tokens": model_bases, "job_tokens": bases_seen}, checkpoint)
             print(f"Saved checkpoint to {checkpoint}")
 
         if device.type == "cuda" and cfg.profiling.enabled:

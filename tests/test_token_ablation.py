@@ -17,6 +17,9 @@ class Rows(list):
     def filter(self, *args):
         return self
 
+    def select(self, indices):
+        return Rows(self[i] for i in indices)
+
     def map(self, *args, **kwargs):
         return self
 
@@ -72,7 +75,8 @@ class TokenAblation(unittest.TestCase):
                      patch.object(train, "get_original_cwd", return_value=folder), \
                      patch.object(train, "trackio") as tracker:
                     train.main.__wrapped__(cfg)
-                    shuffle.assert_called_once_with(seed=cfg.data.shuffle_seed)
+                    if not cfg.get("resume_pre_decay"):
+                        shuffle.assert_called_once_with(seed=cfg.data.shuffle_seed)
                     return tracker.log.call_args_list
 
             initial = {k: v.clone() for k, v in model.state_dict().items()}
@@ -98,3 +102,19 @@ class TokenAblation(unittest.TestCase):
             cfg.optimizer.ablation_interval = 0
             run()
             torch.testing.assert_close(model.state_dict(), state["model"], rtol=0, atol=0)
+
+            # Resume the first pre-decay state on fresh rows. Its original
+            # 20-step endpoint must no longer change the LR at step 20.
+            rows = Rows({"input_ids": torch.tensor([i, 1])} for i in range(32))
+            cfg.resume_pre_decay = str(root / "pre-decay-18.pt")
+            cfg.data.skip_filtered_prefix = 20
+            cfg.optimizer.warmup = 0
+            model.seen.clear()
+            logs = run()
+            self.assertEqual(model.seen, list(range(20, 32)))
+            self.assertEqual([(c.kwargs["step"], c.args[0]["train/lr"]) for c in logs
+                              if "train/lr" in c.args[0]][:2], [(19, .003), (20, .003)])
+            torch.testing.assert_close(model.state_dict(), state["model"], rtol=0, atol=0)
+            cfg.data.skip_filtered_prefix = 21
+            with self.assertRaisesRegex(ValueError, "fresh rows"):
+                run()
