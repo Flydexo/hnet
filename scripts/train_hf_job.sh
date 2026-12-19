@@ -41,10 +41,13 @@ if [[ ! "${1:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
 fi
 bucket=$1
 shift
+# Keep compatibility with the sweep launcher: bucket NAME -- overrides.
+if [[ "$mode" == train && $# -ge 2 && "$1" != *=* && "$2" == -- ]]; then
+    shift
+fi
 if [[ "${1:-}" == -- ]]; then
     shift
 fi
-name=$2
 
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
@@ -68,11 +71,26 @@ run_id="$(date -u +%Y%m%dT%H%M%SZ)-${revision:0:8}-${bundle_dir##*.}"
 run_path="hnet-runs/$run_id"
 bucket_uri="hf://buckets/$bucket"
 
+name=$run_id
+if [[ "$mode" == train ]]; then
+    for override in "$@"; do
+        case "$override" in
+            trackio.run_name=*|++trackio.run_name=*)
+                name=${override#*=}
+                case "$name" in
+                    \"*\") name=${name:1:${#name}-2} ;;
+                    \'*\') name=${name:1:${#name}-2} ;;
+                esac
+                ;;
+        esac
+    done
+fi
+
 job_options=(
     --flavor "$flavor" --timeout "$timeout" --detach
     --label "revision=$revision" --label "mode=$mode"
     --volume "$bucket_uri:/hnet-bucket"
-    --name $name
+    --name "$name"
 )
 if [[ -n "${HNET_JOB_NAMESPACE:-}" ]]; then
     job_options+=(--namespace "$HNET_JOB_NAMESPACE")
