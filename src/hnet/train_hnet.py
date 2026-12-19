@@ -1,6 +1,7 @@
 """Train H-Net with the notebook's next-token training loop."""
 
 import os
+from io import BytesIO
 from time import perf_counter
 from pathlib import Path
 
@@ -127,6 +128,16 @@ def profile_schedule(steps):
     )
 
 
+def ablation_endpoints(limit, warmup, decay, interval):
+    if interval <= 0 or limit % interval or not 0 < decay < interval:
+        raise ValueError("Ablation needs a multiple of the interval and a shorter positive decay")
+    # Skip budgets whose decay would interrupt warmup.
+    ends = [n for n in range(interval, limit + 1, interval) if n - decay >= warmup]
+    if not ends:
+        raise ValueError("No complete decay fits after warmup")
+    return ends
+
+
 @hydra.main(version_base="1.3", config_path="conf", config_name="hnet")
 def main(cfg: DictConfig) -> None:
 
@@ -196,19 +207,73 @@ def main(cfg: DictConfig) -> None:
     if min(cfg.optimizer.warmup, cfg.optimizer.lr_decay) < 0 or cfg.optimizer.warmup + cfg.optimizer.lr_decay > 1:
         raise ValueError("Warmup and decay fractions must be nonnegative and sum to at most one")
 
+    interval = cfg.optimizer.get("ablation_interval", 0)
+    endpoints = ablation_endpoints(limit, warmup, decay, interval) if interval else []
+    if endpoints:
+        required = (limit + (len(endpoints) - 1) * decay) * cfg.data.batch_size
+        if len(train_set) < required:
+            raise ValueError(f"Need {required} distinct training rows, found {len(train_set)}")
+        print(f"Using {required} of {len(train_set)} filtered training rows without wrapping")
+    endpoint = endpoints[0] if interval else limit
+
     def lambda_scheduler(step):
-        if step >= limit:
+        if step >= endpoint:
             return 0.0
         if step < warmup:
             return (step + 1) / warmup
-        if step < limit - decay:
+        if step < endpoint - decay:
             return 1.0
-        return 1.0 - math.sqrt((step - (limit - decay)) / decay)
+        return 1.0 - math.sqrt((step - (endpoint - decay)) / decay)
 
     scheduler = LambdaLR(optimizer, lr_lambda=lambda_scheduler)
 
     estimate = ModelFlops(base_model, cfg.model) if cfg.profiling.enabled else None
     peak = peak_tflops(device, cfg.profiling.peak_tflops) if estimate else None
+    checkpoint = artifact_path(cfg.checkpoint_path, "model.pt")
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+
+    def state(step):
+        return {
+            "model": base_model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "step": step,
+            "model_config": OmegaConf.to_container(cfg.model, resolve=True),
+            "config": OmegaConf.to_container(cfg, resolve=True),
+        }
+
+    def evaluate(log_step, extra):
+        model.eval()
+        with torch.inference_mode():
+            total_loss = 0.0
+            total_tokens = 0
+
+            for batch in islice(test_dataloader, cfg.optimizer.test_steps):
+                ids = batch["input_ids"]
+                targets = torch.zeros_like(ids)
+                targets[:,:-1] = ids[:,1:]
+                input_ids = ids.view(-1, context_len).to(device)
+                targets = targets.view(-1, context_len).to(device)
+                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    logits, p, b = model(input_ids)
+                    cross_entropy = nn.functional.cross_entropy(
+                        logits.transpose(1, 2), targets, ignore_index=ce_loss.ignore_index, reduction="sum"
+                    )
+                cross_entropy_value = cross_entropy.item()
+
+                total_loss += cross_entropy_value
+                total_tokens += (targets != 0).sum().item()
+
+            val_ce = total_loss / total_tokens
+        model.train()
+        trackio.log({
+            "test/cross_entropy": val_ce,
+            "val/cross_entropy": val_ce,
+            "val/bits_per_base": val_ce / math.log(2),
+            **extra,
+        }, step=log_step)
+        print(f"Evaluation at update {log_step}: CE={val_ce:.7f} {extra}")
+
     trackio.init(
         project=cfg.trackio.project,
         name=cfg.trackio.run_name,
@@ -246,6 +311,10 @@ def main(cfg: DictConfig) -> None:
         ) as prof:
             with record_function("training_loop"):
                 step = 0
+                updates = 0
+                bases_seen = 0
+                model_bases = 0
+                snapshot = None
                 interval_bases = 0
                 interval_flops = 0
                 interval_start = synchronized_time(device)
@@ -253,7 +322,10 @@ def main(cfg: DictConfig) -> None:
                     for batch in dataloader:
                         log_step = step == 0 or (step + 1) % 10 == 0 or step + 1 == limit
                         metrics = {} if log_step else None
-                        interval_bases += batch["input_ids"].numel()
+                        bases = batch["input_ids"].numel()
+                        interval_bases += bases
+                        bases_seen += bases
+                        model_bases += bases
                         if device.type == "cuda" and cfg.profiling.enabled:
                             start = torch.cuda.Event(enable_timing=True)
                             end = torch.cuda.Event(enable_timing=True)
@@ -286,6 +358,7 @@ def main(cfg: DictConfig) -> None:
                             scheduler.step()
                             optimizer.zero_grad()
                         step += 1
+                        updates += 1
                         if device.type == "cuda" and cfg.profiling.enabled:
                             end.record()
                             events.append((start, end))
@@ -316,23 +389,59 @@ def main(cfg: DictConfig) -> None:
                                 "optim/lr_outer": outer_lr,
                                 "optim/lr_inner": inner_lr,
                                 "performance/bases_per_second": interval_bases / elapsed,
-                            }, step=step)
+                                **({"ablation/model_step": step, "ablation/model_tokens": model_bases,
+                                    "ablation/job_tokens": bases_seen, "ablation/endpoint": endpoint,
+                                    "ablation/in_decay": int(step > endpoint - decay)} if interval else {}),
+                            }, step=updates)
                             interval_bases = 0
                             interval_start = perf_counter()
+                        if interval and step == endpoint - decay:
+                            # Serialize before the branch mutates parameters or Adam moments.
+                            snapshot = BytesIO()
+                            torch.save({
+                                **state(step), "model_tokens": model_bases, "job_tokens": bases_seen,
+                                "updates": updates, "endpoint": endpoint,
+                                "cpu_rng": torch.get_rng_state(),
+                                "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                            }, snapshot)
+                            path = checkpoint.with_name(f"pre-decay-{step}.pt")
+                            path.write_bytes(snapshot.getvalue())
+                            print(f"Saved {path} at update {updates}")
+                            interval_start = synchronized_time(device)
+                        if interval and step == endpoint:
+                            path = checkpoint if step == limit else checkpoint.with_name(f"model-{step}.pt")
+                            torch.save({**state(step), "model_tokens": model_bases,
+                                        "job_tokens": bases_seen, "updates": updates}, path)
+                            evaluate(updates, {"ablation/budget_steps": step,
+                                               "ablation/budget_tokens": model_bases})
+                            if step < limit:
+                                # Rewind training state but keep the one-pass data iterator advancing.
+                                snapshot.seek(0)
+                                saved = torch.load(snapshot, weights_only=True)
+                                base_model.load_state_dict(saved["model"])
+                                optimizer.load_state_dict(saved["optimizer"])
+                                scheduler.load_state_dict(saved["scheduler"])
+                                torch.set_rng_state(saved["cpu_rng"])
+                                if device.type == "cuda":
+                                    torch.cuda.set_rng_state(saved["cuda_rng"], device)
+                                step = saved["step"]
+                                model_bases = saved["model_tokens"]
+                                endpoint += interval
+                                # AdamW.load_state_dict replaces the parameter-group dictionaries.
+                                groups = {id(p): g for g in optimizer.param_groups for p in g["params"]}
+                                outer_group = groups[id(base_model.encoder_sequence_model.norm.weight)]
+                                inner_group = groups[id(base_model.transformer.norm.weight)]
+                                del saved
+                                snapshot = None
+                                interval_start = synchronized_time(device)
                         if step == limit:
                             break
+                    if interval and step < limit:
+                        raise RuntimeError("Training data exhausted; refusing to reuse rows")
 
-        checkpoint = artifact_path(cfg.checkpoint_path, "model.pt")
-        checkpoint.parent.mkdir(parents=True, exist_ok=True)
-        torch.save({
-            "model": base_model.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "scheduler": scheduler.state_dict(),
-            "step": step,
-            "model_config": OmegaConf.to_container(cfg.model, resolve=True),
-            "config": OmegaConf.to_container(cfg, resolve=True),
-        }, checkpoint)
-        print(f"Saved checkpoint to {checkpoint}")
+        if not interval:
+            torch.save(state(step), checkpoint)
+            print(f"Saved checkpoint to {checkpoint}")
 
         if device.type == "cuda" and cfg.profiling.enabled:
             torch.cuda.synchronize()
@@ -351,39 +460,10 @@ def main(cfg: DictConfig) -> None:
             trackio.log({
                 "train/tokens_per_second": tokens_per_second,
                 "train/peak_vram_mb": peak_vram_mb,
-            }, step=step)
+            }, step=updates)
 
-        model.eval()
-        with torch.inference_mode():
-            total_loss = 0.0
-            total_tokens = 0
-
-            for batch in islice(test_dataloader, cfg.optimizer.test_steps):
-                ids = batch["input_ids"]
-                targets = torch.zeros_like(ids)
-                targets[:,:-1] = ids[:,1:]
-                input_ids = ids.view(-1, context_len).to(device)
-                targets = targets.view(-1, context_len).to(device)
-                with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                    logits, p, b = model(input_ids)
-                    cross_entropy = nn.functional.cross_entropy(
-                        logits.transpose(1, 2), targets, ignore_index=ce_loss.ignore_index, reduction="sum"
-                    )
-                cross_entropy_value = cross_entropy.item()
-
-                total_loss += cross_entropy_value
-                total_tokens += (targets != 0).sum().item()
-
-            val_ce = total_loss / total_tokens
-            trackio.log(
-                {
-                    "test/cross_entropy": val_ce,
-                    "val/cross_entropy": val_ce,
-                    "val/bits_per_base": val_ce / math.log(2),
-                },
-                step=step,
-            )
-
+        if not interval:
+            evaluate(step, {})
 
     finally:
         trackio.finish()
