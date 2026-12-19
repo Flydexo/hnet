@@ -150,6 +150,7 @@ def main(cfg: DictConfig) -> None:
         cfg.data.name, split=cfg.data.train_split, token=os.getenv("HF_TOKEN") or None
     ).filter(lambda seq: 'X' not in seq["seq"])
     train_set = train_set.map(tokenize, batched=True, remove_columns=train_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
+    train_set = train_set.shuffle(seed=cfg.data.shuffle_seed)
 
     test_set = load_dataset(
         cfg.data.name, split=cfg.data.test_split, token=os.getenv("HF_TOKEN") or None

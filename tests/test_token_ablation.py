@@ -23,6 +23,9 @@ class Rows(list):
     def with_format(self, *args):
         return self
 
+    def shuffle(self, *, seed):
+        return self
+
 
 class TinyModel(nn.Module):
     def __init__(self, **kwargs):
@@ -57,17 +60,19 @@ class TokenAblation(unittest.TestCase):
                                warmup=1/3, lr_decay=2/30, ablation_interval=10, test_steps=1),
                 loss=dict(compression_ratio=3, ratio_loss_coefficient=.03),
                 data=dict(name="fake", train_split="train", test_split="test",
-                          batch_size=1, num_proc=1, num_workers=0),
+                          shuffle_seed=17, batch_size=1, num_proc=1, num_workers=0),
                 compilation=dict(enabled=False), profiling=dict(enabled=False),
                 trackio=dict(project="test", run_name="test"), checkpoint_path="model.pt"))
             rows = Rows({"input_ids": torch.tensor([i, 1])} for i in range(32))
             model = TinyModel()
             def run():
                 with patch.object(train, "load_dataset", return_value=rows), \
+                     patch.object(rows, "shuffle", wraps=rows.shuffle) as shuffle, \
                      patch.object(train, "HNet", return_value=model), \
                      patch.object(train, "get_original_cwd", return_value=folder), \
                      patch.object(train, "trackio") as tracker:
                     train.main.__wrapped__(cfg)
+                    shuffle.assert_called_once_with(seed=cfg.data.shuffle_seed)
                     return tracker.log.call_args_list
 
             initial = {k: v.clone() for k, v in model.state_dict().items()}
