@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 from functools import reduce
-
+from mup import MuReadout
 
 class RoPE(nn.Module):
     """Rotate adjacent Q/K pairs within each head, leaving V unchanged."""
@@ -47,7 +47,7 @@ class RoPE(nn.Module):
 
 
 class MultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, window_size=128):
+    def __init__(self, d_hidden, n_heads, context_len, window_size=128, *, use_mup=False):
         super().__init__()
         self.n_heads = n_heads
         self.d_head = d_hidden // n_heads
@@ -59,6 +59,7 @@ class MultiHeadAttention(nn.Module):
 
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
+        self.softmax_scale = 1 / self.d_head if use_mup else None
         if window_size < 1:
             raise ValueError("window_size must be positive")
 
@@ -71,19 +72,20 @@ class MultiHeadAttention(nn.Module):
         qkv = self.qkv(x).reshape(batch, length, 3, self.n_heads, self.d_head)
 
         output = flash_attn_qkvpacked_func(
-            self.rope(qkv), causal=True, window_size=(self.window_size - 1, 0)
+            self.rope(qkv), causal=True, window_size=(self.window_size - 1, 0),
+            softmax_scale=self.softmax_scale,
         )
 
         return self.w(output.reshape(batch, length, channels))
 
 class NormedAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False):
         super().__init__()
         self.norm = nn.RMSNorm(d_hidden)
         if varlen:
-            self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len)
+            self.mla = VariableLengthMultiHeadAttention(d_hidden, n_heads, context_len, use_mup=use_mup)
         else:
-            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size)
+            self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size, use_mup=use_mup)
 
     def forward(self, x, cu=None):
         normed = self.norm(x)
@@ -99,10 +101,10 @@ class NormedFFN(nn.Module):
         return self.ffn(self.norm(x))
 
 class TransformerBlock(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128):
+    def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False):
         super().__init__()
         self.layers = nn.ModuleList([
-            NormedAttention(d_hidden, n_heads, context_len, varlen, window_size),
+            NormedAttention(d_hidden, n_heads, context_len, varlen, window_size, use_mup=use_mup),
             NormedFFN(d_hidden)
         ])
 
@@ -110,11 +112,11 @@ class TransformerBlock(nn.Module):
         return reduce(lambda x, layer: layer(x, cu)+x, self.layers, x)
 
 class VariableLengthMultiHeadAttention(nn.Module):
-    def __init__(self, d_hidden, n_heads, context_len):
+    def __init__(self, d_hidden, n_heads, context_len, *, use_mup=False):
         super().__init__()
         self.n_heads = n_heads
         self.d_hidden = d_hidden
-        self.qkv = nn.Linear(d_hidden, 3*d_hidden, bias=False)
+        self.qkv = nn.Linear(d_hidden, 3 * d_hidden, bias=False)
         self.w = nn.Linear(d_hidden, d_hidden, bias=False)
         self.d_head = d_hidden // n_heads
         self.context_len = context_len
@@ -122,6 +124,7 @@ class VariableLengthMultiHeadAttention(nn.Module):
 
         assert d_hidden % n_heads == 0
         assert self.d_head % 2 == 0
+        self.softmax_scale = 1 / self.d_head if use_mup else None
 
 
     def forward(self, x, cu):
@@ -131,22 +134,26 @@ class VariableLengthMultiHeadAttention(nn.Module):
 
         qkv = self.qkv(x).reshape(-1, 3, self.n_heads, self.d_head)
         output = flash_attn_varlen_qkvpacked_func(
-            self.rope(qkv, cu_seqlens=cu), cu, self.context_len, causal=True
+            self.rope(qkv, cu_seqlens=cu), cu, self.context_len, causal=True,
+            softmax_scale=self.softmax_scale,
         )
 
         return self.w(output.reshape(C, D))
 
 class Transformer(nn.Module):
-    def __init__(self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False, window_size=128):
+    def __init__(
+        self, dict_size, d_hidden, n_layers, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False,
+    ):
         super().__init__()
         self.embedding = nn.Embedding(dict_size, d_hidden)
         self.layers = nn.ModuleList(
-            TransformerBlock(d_hidden, n_heads, context_len, varlen, window_size)
+            TransformerBlock(d_hidden, n_heads, context_len, varlen, window_size, use_mup=use_mup)
             for _ in range(n_layers)
         )
         self.norm = nn.RMSNorm(d_hidden)
         self.varlen = varlen
-        self.lm_head = nn.Linear(d_hidden, dict_size,bias=False)
+        readout = MuReadout if use_mup else nn.Linear
+        self.lm_head = readout(d_hidden, dict_size, bias=False)
 
     def compute_hidden_layer(self, x, embed=True, cu=None):
         if embed:

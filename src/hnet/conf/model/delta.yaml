@@ -1,0 +1,6 @@
+defaults:
+  - base
+  - _self_
+
+en_layers: 8
+n_layers: 16

@@ -13,6 +13,7 @@ dependencies = [
     "jupyter>=1.1.1",
     "matplotlib>=3.11.2",
     "mtlflashattn>=0.2.0",
+    "mup>=1.0.0",
     "python-dotenv>=1.0",
     "torch>=2.15.0",
     "trackio>=0.24.0",

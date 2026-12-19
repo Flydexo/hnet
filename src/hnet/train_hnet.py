@@ -26,6 +26,7 @@ from torch.optim.lr_scheduler import LambdaLR
 import math
 from torch.nn.utils import clip_grad_norm_
 import numpy as np
+from mup import MuAdamW, set_base_shapes
 
 @contextmanager
 def maybe_profile(activities, record_shapes,
@@ -146,6 +147,7 @@ def main(cfg: DictConfig) -> None:
     load_dotenv(Path(get_original_cwd()) / ".env")
     device = torch.device(cfg.device)
     context_len = cfg.model.context_len
+    use_mup = cfg.get("mup", {}).get("enabled", False)
     start_step = 0
     start_tokens = 0
     resume = None
@@ -160,6 +162,14 @@ def main(cfg: DictConfig) -> None:
             raise ValueError("Resume requires one longer, unbranched schedule")
         if resume["scheduler"]["last_epoch"] != start_step or resume["model_config"] != cfg.model:
             raise ValueError("Checkpoint step or model mismatch")
+        original_mup = original.get("mup", {})
+        if original_mup.get("enabled", False) != use_mup:
+            raise ValueError("Resume requires matching parameterization (mup.enabled)")
+        if use_mup and any(
+            original_mup.get("base", {}).get(key) != cfg.mup.base[key]
+            for key in ("ed_hidden", "d_hidden")
+        ):
+            raise ValueError("Resume requires matching muP base widths")
         if any(original["data"][k] != cfg.data[k] for k in ("name", "train_split", "batch_size")):
             raise ValueError("Resume requires the original training split and batch size")
         if any(original["optimizer"][k] != cfg.optimizer[k] for k in ("lr", "beta1", "beta2")):
@@ -194,7 +204,23 @@ def main(cfg: DictConfig) -> None:
         test_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size, pin_memory=device.type =="cuda"
     )
 
-    model = HNet(**cfg.model).to(device)
+    model = HNet(**cfg.model, use_mup=use_mup).to(device)
+    if use_mup:
+        # Match the target's parameter names at any depth. Only vary width
+        # between the shape references so vocabulary size stays finite.
+        reference = dict(cfg.mup.base)
+        reference.update(
+            dict_size=cfg.model.dict_size, en_layers=cfg.model.en_layers, n_layers=cfg.model.n_layers
+        )
+        wider = {
+            **reference,
+            "ed_hidden": 2 * reference["ed_hidden"],
+            "d_hidden": 2 * reference["d_hidden"],
+        }
+        with torch.device("meta"):
+            base_reference = HNet(**reference)
+            wider_reference = HNet(**wider)
+        set_base_shapes(model=model, base=base_reference, delta=wider_reference)
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}")
@@ -214,10 +240,11 @@ def main(cfg: DictConfig) -> None:
     decay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim >= 2]
     nodecay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim < 2]
     optim_groups = [
-        {"params": decay_params},
+        {"params": decay_params, "weight_decay": 0.01},
         {"params": nodecay_params, "weight_decay": 0.0},
     ]
-    optimizer = torch.optim.AdamW(optim_groups, lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
+    adamw = MuAdamW if use_mup else torch.optim.AdamW
+    optimizer = adamw(optim_groups, lr=cfg.optimizer.lr, betas=(cfg.optimizer.beta1, cfg.optimizer.beta2))
 
 
     if resume is not None:

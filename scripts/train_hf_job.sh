@@ -190,7 +190,7 @@ REMOTE
 git archive --format=tar.gz "$revision" -- \
     .python-version README.md pyproject.toml uv.lock scripts/install_flash_attn.sh scripts/train_with_bucket.py \
     src/hnet/__init__.py src/hnet/train_hnet.py src/hnet/mfu.py src/hnet/hnet.py src/hnet/ema_kernels.py \
-    src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml \
+    src/hnet/transformer.py src/hnet/conf/hnet.yaml src/hnet/conf/training.yaml src/hnet/conf/model \
     > "$bundle_dir/source.tar.gz"
 
 image=docker.io/nvidia/cuda:13.2.0-devel-ubuntu24.04

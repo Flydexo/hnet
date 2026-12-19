@@ -1,17 +1,8 @@
 defaults:
   - training
+  - model: base
+  - model@mup.base: base
   - _self_
-
-model:
-  dict_size: 6
-  ed_hidden: 64
-  en_layers: 4
-  en_heads: 4
-  d_hidden: 128
-  n_layers: 8
-  n_heads: 8
-  context_len: 512
-  window_size: 256
 
 seed: 0
 

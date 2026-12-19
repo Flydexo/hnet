@@ -22,6 +22,9 @@ data:
   num_workers: 4
   num_proc: 4
 
+mup:
+  enabled: true
+
 profiling:
   peak_tflops: 70
   enabled: true
