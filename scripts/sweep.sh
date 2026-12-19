@@ -10,7 +10,7 @@ for bs in 8 16 32 64; do
     if test -e "$logfile"; then continue; fi
 
     echo "$name"
-    bash scripts/train_hf_job.sh flydexo/hnet-ema -- \
+    bash scripts/train_hf_job.sh flydexo/hnet-ema $name -- \
         seed=0 \
         "trackio.run_name=$name" \
         optimizer.lr=0.005 \

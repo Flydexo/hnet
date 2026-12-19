@@ -254,7 +254,7 @@ def main(cfg: DictConfig) -> None:
                         log_step = step == 0 or (step + 1) % 10 == 0 or step + 1 == limit
                         metrics = {} if log_step else None
                         interval_bases += batch["input_ids"].numel()
-                        if device.type == "cuda":
+                        if device.type == "cuda" and cfg.profiling.enabled:
                             start = torch.cuda.Event(enable_timing=True)
                             end = torch.cuda.Event(enable_timing=True)
                             start.record()
@@ -286,7 +286,7 @@ def main(cfg: DictConfig) -> None:
                             scheduler.step()
                             optimizer.zero_grad()
                         step += 1
-                        if device.type == "cuda":
+                        if device.type == "cuda" and cfg.profiling.enabled:
                             end.record()
                             events.append((start, end))
                             lengths.append(float(input_ids.shape[0]*input_ids.shape[1]))
@@ -334,7 +334,7 @@ def main(cfg: DictConfig) -> None:
         }, checkpoint)
         print(f"Saved checkpoint to {checkpoint}")
 
-        if device.type == "cuda":
+        if device.type == "cuda" and cfg.profiling.enabled:
             torch.cuda.synchronize()
             times = []
             for (start,end) in events:

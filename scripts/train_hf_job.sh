@@ -44,6 +44,7 @@ shift
 if [[ "${1:-}" == -- ]]; then
     shift
 fi
+name=$2
 
 cd "$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 revision=$(git rev-parse HEAD)
@@ -71,6 +72,7 @@ job_options=(
     --flavor "$flavor" --timeout "$timeout" --detach
     --label "revision=$revision" --label "mode=$mode"
     --volume "$bucket_uri:/hnet-bucket"
+    --name $name
 )
 if [[ -n "${HNET_JOB_NAMESPACE:-}" ]]; then
     job_options+=(--namespace "$HNET_JOB_NAMESPACE")
