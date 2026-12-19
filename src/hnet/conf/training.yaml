@@ -10,6 +10,7 @@ optimizer:
   test_steps: 100
   beta1: 0.9
   beta2: 0.95
+  weight_decay: 0.05
 
 data:
   name: yourui/hg38

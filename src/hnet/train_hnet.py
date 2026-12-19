@@ -248,7 +248,7 @@ def main(cfg: DictConfig) -> None:
     decay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim >= 2]
     nodecay_params = [p for n, p in model.named_parameters() if p.requires_grad and p.ndim < 2]
     optim_groups = [
-        {"params": decay_params, "weight_decay": 0.01},
+        {"params": decay_params, "weight_decay": cfg.optimizer.weight_decay},
         {"params": nodecay_params, "weight_decay": 0.0},
     ]
     adamw = MuAdamW if use_mup else torch.optim.AdamW
