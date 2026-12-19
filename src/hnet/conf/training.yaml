@@ -1,16 +1,20 @@
 device: cuda
+resume_pre_decay: null
 
 optimizer:
   lr: 0.005
   lr_decay: 0.2
   warmup: 0.1
   steps: 1000
+  ablation_interval: 0  # Set a budget spacing to branch off independent decays.
   test_steps: 100
   beta1: 0.9
   beta2: 0.95
 
 data:
   name: yourui/hg38
+  revision: null
+  skip_filtered_prefix: 0
   train_split: train
   test_split: test
   shuffle_seed: 0

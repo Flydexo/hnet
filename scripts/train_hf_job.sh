@@ -90,8 +90,13 @@ job_options=(
     --flavor "$flavor" --timeout "$timeout" --detach
     --label "revision=$revision" --label "mode=$mode"
     --volume "$bucket_uri:/hnet-bucket"
-    --name "$name"
 )
+# Older HF clients expose --namespace but no --name.
+if hf jobs run --help | grep -Eq -- '(^|[[:space:]])--name[[:space:]]'; then
+    job_options+=(--name "$name")
+else
+    job_options+=(--label "name=$name")
+fi
 if [[ -n "${HNET_JOB_NAMESPACE:-}" ]]; then
     job_options+=(--namespace "$HNET_JOB_NAMESPACE")
 fi
