@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from functools import reduce
 from mup import MuReadout
 
@@ -152,6 +153,7 @@ class Transformer(nn.Module):
         )
         self.norm = nn.RMSNorm(d_hidden)
         self.varlen = varlen
+        self.activation_checkpointing = False
         readout = MuReadout if use_mup else nn.Linear
         self.lm_head = readout(d_hidden, dict_size, bias=False)
 
@@ -164,8 +166,12 @@ class Transformer(nn.Module):
     def compute_hidden_layer(self, x, embed=True, cu=None):
         if embed:
             x = self.embedding(x)
-        output  = reduce(lambda x, layer: layer(x, cu), self.layers, x)
-        return self.norm(output)
+        if self.activation_checkpointing and self.training and torch.is_grad_enabled():
+            for layer in self.layers:
+                x = checkpoint(layer, x, cu, use_reentrant=False)
+        else:
+            x = reduce(lambda hidden, layer: layer(hidden, cu), self.layers, x)
+        return self.norm(x)
 
     def forward(self, x, embed=True, cu=None):
         return self.lm_head(self.compute_hidden_layer(x, embed, cu))

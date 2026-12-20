@@ -6,6 +6,7 @@ optimizer:
   lr_decay: 0.2
   warmup: 0.1
   steps: 1000
+  plateau_checkpoints: false
   ablation_interval: 0  # Set a budget spacing to branch off independent decays.
   test_steps: 100
   beta1: 0.9
@@ -19,6 +20,7 @@ data:
   train_split: train
   test_split: test
   shuffle_seed: 0
+  allow_repeat: true
   batch_size: 32
   num_workers: 4
   num_proc: 4
@@ -29,9 +31,11 @@ mup:
 
 profiling:
   peak_tflops: 70
+  log_model_flops: false
   enabled: true
 
 compilation:
+  activation_checkpointing: false
   mode: "default"
   backend: "inductor"
   fullgraph: false
