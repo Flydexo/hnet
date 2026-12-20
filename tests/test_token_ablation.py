@@ -105,6 +105,15 @@ class TokenAblation(unittest.TestCase):
             run()
             torch.testing.assert_close(model.state_dict(), state["model"], rtol=0, atol=0)
 
+            cfg.trackio.log_training = False
+            model.load_state_dict(initial)
+            logs = run()
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0].kwargs["step"], 30)
+            self.assertIn("val/cross_entropy", logs[0].args[0])
+            torch.testing.assert_close(model.state_dict(), state["model"], rtol=0, atol=0)
+            cfg.trackio.log_training = True
+
             # Resume the first pre-decay state on fresh rows. Its original
             # 20-step endpoint must no longer change the LR at step 20.
             rows = Rows({"input_ids": torch.tensor([i, 1])} for i in range(32))

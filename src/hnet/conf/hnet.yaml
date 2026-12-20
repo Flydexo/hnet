@@ -19,6 +19,7 @@ loss:
 trackio:
   project: hnet
   run_name: hf-job
+  log_training: true
 
 checkpoint_path: null
 trace_path: null

@@ -353,6 +353,30 @@ def main(cfg: DictConfig) -> None:
             "config": OmegaConf.to_container(cfg, resolve=True),
         }
 
+    log_training = cfg.trackio.get("log_training", True)
+    tracking_started = False
+
+    def start_tracking():
+        nonlocal tracking_started
+        if tracking_started:
+            return
+        trackio.init(
+            project=cfg.trackio.project,
+            name=cfg.trackio.run_name,
+            server_url=os.getenv("TRACKIO_SERVER_URL") or None,
+            config={
+                **OmegaConf.to_container(cfg, resolve=True),
+                "peak_tflops": peak,
+                "ema_backend": ema_backend(device),
+                "sequence_attention_backend": "metal_flash_attn" if device.type == "mps" else "flash_attn",
+                "total_params": total_params,
+                "trainable_params": trainable_params,
+                "initialization_outer_scale": e_layer_scaling,
+                "initialization_inner_scale": layer_scaling,
+            },
+        )
+        tracking_started = True
+
     def evaluate(log_step, extra):
         model.eval()
         with torch.inference_mode():
@@ -377,6 +401,7 @@ def main(cfg: DictConfig) -> None:
 
             val_ce = total_loss / total_tokens
         model.train()
+        start_tracking()
         trackio.log({
             "test/cross_entropy": val_ce,
             "val/cross_entropy": val_ce,
@@ -385,21 +410,8 @@ def main(cfg: DictConfig) -> None:
         }, step=log_step)
         print(f"Evaluation at update {log_step}: CE={val_ce:.7f} {extra}")
 
-    trackio.init(
-        project=cfg.trackio.project,
-        name=cfg.trackio.run_name,
-        server_url=os.getenv("TRACKIO_SERVER_URL") or None,
-        config={
-            **OmegaConf.to_container(cfg, resolve=True),
-            "peak_tflops": peak,
-            "ema_backend": ema_backend(device),
-            "sequence_attention_backend": "metal_flash_attn" if device.type == "mps" else "flash_attn",
-            "total_params": total_params,
-            "trainable_params": trainable_params,
-            "initialization_outer_scale": e_layer_scaling,
-            "initialization_inner_scale": layer_scaling,
-        },
-    )
+    if log_training:
+        start_tracking()
     try:
         events = []
         lengths = []
@@ -430,10 +442,10 @@ def main(cfg: DictConfig) -> None:
                 snapshot = None
                 interval_bases = 0
                 interval_flops = 0
-                interval_start = synchronized_time(device)
+                interval_start = synchronized_time(device) if log_training else None
                 while step < limit:
                     for batch in dataloader:
-                        log_step = step == start_step or (step + 1) % 10 == 0 or step + 1 == limit
+                        log_step = log_training and (step == start_step or (step + 1) % 10 == 0 or step + 1 == limit)
                         metrics = {} if log_step else None
                         bases = batch["input_ids"].numel()
                         interval_bases += bases
@@ -459,7 +471,7 @@ def main(cfg: DictConfig) -> None:
                             routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
                             weighted_ratio_loss = cfg.loss.ratio_loss_coefficient * routing_loss
                             batch_loss = cross_entropy + weighted_ratio_loss
-                        if updates == 0:
+                        if log_step and updates == 0:
                             # Record the actual first training batch at step zero,
                             # before backward or any optimizer update.
                             trackio.log({
@@ -528,7 +540,7 @@ def main(cfg: DictConfig) -> None:
                             path = checkpoint.with_name(f"pre-decay-{step}.pt")
                             path.write_bytes(snapshot.getvalue())
                             print(f"Saved {path} at update {updates}")
-                            interval_start = synchronized_time(device)
+                            interval_start = synchronized_time(device) if log_training else None
                         if interval and step == endpoint:
                             path = checkpoint if step == limit else checkpoint.with_name(f"model-{step}.pt")
                             torch.save({**state(step), "model_tokens": model_bases,
@@ -554,7 +566,7 @@ def main(cfg: DictConfig) -> None:
                                 inner_group = groups[id(base_model.transformer.norm.weight)]
                                 del saved
                                 snapshot = None
-                                interval_start = synchronized_time(device)
+                                interval_start = synchronized_time(device) if log_training else None
                         if step == limit:
                             break
                     if (interval or start_step) and step < limit:
@@ -578,16 +590,18 @@ def main(cfg: DictConfig) -> None:
             peak_vram_mb = (peak_vram / 1024**2).item()
             print(f"Tok/s: {tokens_per_second:.0f}")
             print(f"Peak VRAM: {peak_vram_mb:.0f} MB")
-            trackio.log({
-                "train/tokens_per_second": tokens_per_second,
-                "train/peak_vram_mb": peak_vram_mb,
-            }, step=updates)
+            if log_training:
+                trackio.log({
+                    "train/tokens_per_second": tokens_per_second,
+                    "train/peak_vram_mb": peak_vram_mb,
+                }, step=updates)
 
         if not interval:
             evaluate(step, {})
 
     finally:
-        trackio.finish()
+        if tracking_started:
+            trackio.finish()
 
     print(f"Total: {total_params:,} | Trainable: {trainable_params:,}")
 
