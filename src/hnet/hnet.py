@@ -3,6 +3,7 @@ from torch import nn
 from hnet.ema_kernels import decoder_ema
 from hnet.transformer import Transformer
 import torch.nn.init as init
+from mup import init as mup_init
 from torch.nn.functional import normalize
 
 class Encoder(nn.Module):
@@ -94,6 +95,7 @@ class HNet(nn.Module):
         window_size=128, *, use_mup=False, mup_attention_numerator=1.0,
     ):
         super().__init__()
+        self.use_mup = use_mup
         self.encoder_sequence_model = Transformer(
             dict_size=dict_size, d_hidden=ed_hidden, n_layers=en_layers,
             n_heads=en_heads, context_len=context_len, window_size=window_size, use_mup=use_mup, mup_attention_numerator=mup_attention_numerator,
@@ -110,6 +112,27 @@ class HNet(nn.Module):
         )
         self.decrease_dim = DimDecreaser(d_hidden, ed_hidden)
         self.decoder = Decoder(ed_hidden, context_len)
+
+    def initialize(self, std=None, e_layer_scaling=1.0, layer_scaling=1.0):
+        """Optionally reinitialize transformer matrices, then scale residual outputs once.
+
+        For custom μP initialization, call after set_base_shapes(..., rescale_params=False).
+        Router identity matrices, the decoder's zero skip projection, and 1D parameters
+        keep their original initialization.
+        """
+        initializer = mup_init.trunc_normal_ if self.use_mup else init.trunc_normal_
+        for stack, scale in (
+            (self.encoder_sequence_model, e_layer_scaling),
+            (self.transformer, layer_scaling),
+            (self.decoder_sequence_model, e_layer_scaling),
+        ):
+            if std is not None:
+                for parameter in stack.parameters():
+                    if parameter.dim() == 2:
+                        initializer(parameter, std=std, a=-3*std, b=3*std)
+            if scale != 1.0:
+                stack.initialize(scale)
+
 
     def forward(self, input_bytes, *, metrics=None):
         x = self.encoder_sequence_model.compute_hidden_layer(input_bytes)

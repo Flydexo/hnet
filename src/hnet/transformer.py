@@ -155,6 +155,12 @@ class Transformer(nn.Module):
         readout = MuReadout if use_mup else nn.Linear
         self.lm_head = readout(d_hidden, dict_size, bias=False)
 
+    def initialize(self, layer_scaling):
+        with torch.no_grad():
+            for layer in self.layers:
+                layer.layers[0].mla.w.weight.mul_(layer_scaling)
+                layer.layers[1].ffn.w2.weight.mul_(layer_scaling)
+
     def compute_hidden_layer(self, x, embed=True, cu=None):
         if embed:
             x = self.embedding(x)

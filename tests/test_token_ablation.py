@@ -59,7 +59,7 @@ class TokenAblation(unittest.TestCase):
             root = Path(folder)
             cfg = OmegaConf.create(dict(
                 seed=0, device="cpu", model=dict(context_len=2),
-                optimizer=dict(lr=.003, beta1=.9, beta2=.95, steps=30,
+                optimizer=dict(lr=.003, beta1=.9, beta2=.95, weight_decay=.05, steps=30,
                                warmup=1/3, lr_decay=2/30, ablation_interval=10, test_steps=1),
                 loss=dict(compression_ratio=3, ratio_loss_coefficient=.03),
                 data=dict(name="fake", train_split="train", test_split="test",
@@ -81,6 +81,9 @@ class TokenAblation(unittest.TestCase):
 
             initial = {k: v.clone() for k, v in model.state_dict().items()}
             logs = run()
+            self.assertEqual(logs[0].kwargs["step"], 1)
+            self.assertIn("train/cross_entropy", logs[0].args[0])
+            self.assertIn("routing/boundary_fraction", logs[0].args[0])
             self.assertEqual(model.seen, list(range(32)))
             self.assertEqual([(c.kwargs["step"], c.args[0]["ablation/budget_steps"])
                               for c in logs if "test/cross_entropy" in c.args[0]],
@@ -102,6 +105,15 @@ class TokenAblation(unittest.TestCase):
             cfg.optimizer.ablation_interval = 0
             run()
             torch.testing.assert_close(model.state_dict(), state["model"], rtol=0, atol=0)
+
+            cfg.trackio.log_training = False
+            model.load_state_dict(initial)
+            logs = run()
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0].kwargs["step"], 30)
+            self.assertIn("val/cross_entropy", logs[0].args[0])
+            torch.testing.assert_close(model.state_dict(), state["model"], rtol=0, atol=0)
+            cfg.trackio.log_training = True
 
             # Resume the first pre-decay state on fresh rows. Its original
             # 20-step endpoint must no longer change the LR at step 20.

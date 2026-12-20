@@ -6,6 +6,12 @@ defaults:
 
 seed: 0
 
+initialization:
+  std: null  # null preserves the original initialization; 0.02 selects truncated normal.
+  depth_scaling: false
+  base_en_layers: 4
+  base_n_layers: 8
+
 loss:
   compression_ratio: 3
   ratio_loss_coefficient: 0.03
@@ -13,6 +19,7 @@ loss:
 trackio:
   project: hnet
   run_name: hf-job
+  log_training: true
 
 checkpoint_path: null
 trace_path: null
