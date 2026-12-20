@@ -1,0 +1,10 @@
+defaults:
+  - base
+  - _self_
+
+ed_hidden: 512
+en_layers: 7
+en_heads: 16
+d_hidden: 512
+n_layers: 7
+n_heads: 32
