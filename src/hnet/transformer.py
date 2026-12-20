@@ -87,9 +87,14 @@ class NormedAttention(nn.Module):
         else:
             self.mla = MultiHeadAttention(d_hidden, n_heads, context_len, window_size, use_mup=use_mup, mup_attention_numerator=mup_attention_numerator)
 
-    def forward(self, x, cu=None):
+    def forward(self, x, cu=None, metrics=None, layer_idx=0):
         normed = self.norm(x)
-        return self.mla(normed, cu)
+        attention_residual = self.mla(normed, cu)
+        if metrics is not None:
+            metrics[f"layers/{layer_idx}/pre_attention_rms"] = x.detach().float().square().mean().sqrt()
+            metrics[f"layers/{layer_idx}/post_attention_norm_rms"] = normed.detach().float().square().mean().sqrt()
+            metrics[f"layers/{layer_idx}/std_attention_residual"] = attention_residual.detach().float().std(correction=0)
+        return attention_residual
 
 class NormedFFN(nn.Module):
     def __init__(self, d_hidden):
@@ -97,8 +102,14 @@ class NormedFFN(nn.Module):
         self.norm = nn.RMSNorm(d_hidden)
         self.ffn = SwiGLU(d_hidden)
 
-    def forward(self, x, cu):
-        return self.ffn(self.norm(x))
+    def forward(self, x, cu, metrics=None, layer_idx=0):
+        normed = self.norm(x)
+        residual = self.ffn(normed)
+        if metrics is not None:
+            metrics[f"layers/{layer_idx}/pre_ffn_rms"] = x.detach().float().square().mean().sqrt()
+            metrics[f"layers/{layer_idx}/post_ffn_norm_rms"] = normed.detach().float().square().mean().sqrt()
+            metrics[f"layers/{layer_idx}/std_ffn_residual"] = residual.detach().float().std(correction=0)
+        return residual
 
 class TransformerBlock(nn.Module):
     def __init__(self, d_hidden, n_heads, context_len, varlen=False, window_size=128, *, use_mup=False, mup_attention_numerator=1.0):
@@ -108,8 +119,8 @@ class TransformerBlock(nn.Module):
             NormedFFN(d_hidden)
         ])
 
-    def forward(self, x, cu=None):
-        return reduce(lambda x, layer: layer(x, cu)+x, self.layers, x)
+    def forward(self, x, cu=None, metrics=None, layer_idx=0):
+        return reduce(lambda x, layer: layer(x, cu, metrics=metrics, layer_idx=layer_idx)+x, self.layers, x)
 
 class VariableLengthMultiHeadAttention(nn.Module):
     def __init__(self, d_hidden, n_heads, context_len, *, use_mup=False, mup_attention_numerator=1.0):
@@ -155,14 +166,22 @@ class Transformer(nn.Module):
         readout = MuReadout if use_mup else nn.Linear
         self.lm_head = readout(d_hidden, dict_size, bias=False)
 
-    def compute_hidden_layer(self, x, embed=True, cu=None):
+    def initialize(self, layer_scaling):
+        with torch.no_grad():
+            for layer in self.layers:
+                layer.layers[0].mla.w.weight.mul_(layer_scaling)
+                layer.layers[1].ffn.w2.weight.mul_(layer_scaling)
+
+    def compute_hidden_layer(self, x, embed=True, cu=None, metrics=None, *, stack=None):
         if embed:
             x = self.embedding(x)
-        output  = reduce(lambda x, layer: layer(x, cu), self.layers, x)
-        return self.norm(output)
+        for i, layer in enumerate(self.layers):
+            layer_idx = f"{stack}/{i}" if stack is not None else i
+            x = layer(x, cu=cu, metrics=metrics, layer_idx=layer_idx)
+        return self.norm(x)
 
-    def forward(self, x, embed=True, cu=None):
-        return self.lm_head(self.compute_hidden_layer(x, embed, cu))
+    def forward(self, x, embed=True, cu=None, metrics=None, *, stack=None):
+        return self.lm_head(self.compute_hidden_layer(x, embed, cu, metrics=metrics, stack=stack))
 
 class SwiGLU(nn.Module):
     def __init__(self, d_hidden):

@@ -90,6 +90,16 @@ def routing_metrics(probabilities, boundaries):
     lengths = np.diff(starts, append=mask.size)
     p50, p95 = np.percentile(lengths, [50, 95])
     probs = probabilities.float()
+    # Keep the existing total boundary fraction for compression comparisons,
+    # but measure learned routing separately, without the forced first token.
+    free_mask = mask[:, 1:]
+    free_probs = probs[:, 1:]
+    learned = {}
+    if free_mask.size:
+        learned["routing/non_forced_boundary_fraction"] = float(free_mask.mean())
+        quantiles = (1, 10, 50, 90, 99)
+        values = np.percentile(free_probs.cpu().numpy(), quantiles)
+        learned.update({f"routing/probability_p{q:02d}": float(v) for q, v in zip(quantiles, values)})
     return {
         "routing/boundary_fraction": starts.size / mask.size,
         "routing/mean_probability": probs.mean().item(),
@@ -98,6 +108,7 @@ def routing_metrics(probabilities, boundaries):
         "routing/chunk_length_p95": float(p95),
         "routing/probability_std": probs.std(correction=0).item(),
         "routing/forced_only_fraction": float((mask.sum(axis=1) == 1).mean()),
+        **learned,
     }
 
 
@@ -139,6 +150,22 @@ def ablation_endpoints(limit, warmup, decay, interval):
     return ends
 
 
+def initialization_settings(cfg):
+    options = cfg.get("initialization", {})
+    std = options.get("std")
+    if std is not None and (not math.isfinite(std) or std <= 0):
+        raise ValueError("initialization.std must be finite and positive, or null")
+    outer_scale = inner_scale = 1.0
+    if options.get("depth_scaling", False):
+        for ref, depth in ((options.base_en_layers, cfg.model.en_layers),
+                           (options.base_n_layers, cfg.model.n_layers)):
+            if ref <= 0 or depth <= 0:
+                raise ValueError("Depth scaling requires positive reference and actual depths")
+        outer_scale = math.sqrt(options.base_en_layers / cfg.model.en_layers)
+        inner_scale = math.sqrt(options.base_n_layers / cfg.model.n_layers)
+    return std, outer_scale, inner_scale
+
+
 @hydra.main(version_base="1.3", config_path="conf", config_name="hnet")
 def main(cfg: DictConfig) -> None:
 
@@ -150,6 +177,7 @@ def main(cfg: DictConfig) -> None:
     mup_config = cfg.get("mup", {})
     use_mup = mup_config.get("enabled", False)
     attention_numerator = mup_config.get("attention_numerator", 1.0)
+    init_std, e_layer_scaling, layer_scaling = initialization_settings(cfg)
     if use_mup and (not math.isfinite(attention_numerator) or attention_numerator <= 0):
         raise ValueError("mup.attention_numerator must be finite and positive")
     start_step = 0
@@ -228,7 +256,13 @@ def main(cfg: DictConfig) -> None:
         with torch.device("meta"):
             base_reference = HNet(**reference)
             wider_reference = HNet(**wider)
-        set_base_shapes(model=model, base=base_reference, delta=wider_reference)
+        # Default PyTorch init needs MuReadout's usual conversion; explicit
+        # μP-aware initialization below already sets the correct readout scale.
+        set_base_shapes(model=model, base=base_reference, delta=wider_reference,
+                        rescale_params=init_std is None)
+
+    if init_std is not None or e_layer_scaling != 1.0 or layer_scaling != 1.0:
+        model.initialize(init_std, e_layer_scaling, layer_scaling)
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total parameters: {total_params:,}")
@@ -362,6 +396,8 @@ def main(cfg: DictConfig) -> None:
             "sequence_attention_backend": "metal_flash_attn" if device.type == "mps" else "flash_attn",
             "total_params": total_params,
             "trainable_params": trainable_params,
+            "initialization_outer_scale": e_layer_scaling,
+            "initialization_inner_scale": layer_scaling,
         },
     )
     try:
@@ -423,6 +459,14 @@ def main(cfg: DictConfig) -> None:
                             routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
                             weighted_ratio_loss = cfg.loss.ratio_loss_coefficient * routing_loss
                             batch_loss = cross_entropy + weighted_ratio_loss
+                        if updates == 0:
+                            # Record the actual first training batch at step zero,
+                            # before backward or any optimizer update.
+                            trackio.log({
+                                **routing_metrics(p, b),
+                                **{key: value.item() for key, value in metrics.items()},
+                                "activation/logit_rms": logits.detach().float().square().mean().sqrt().item(),
+                            }, step=0)
                         with record_function("backward"):
                             batch_loss.backward()
                         with record_function("optimizing"):
