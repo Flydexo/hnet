@@ -90,16 +90,6 @@ def routing_metrics(probabilities, boundaries):
     lengths = np.diff(starts, append=mask.size)
     p50, p95 = np.percentile(lengths, [50, 95])
     probs = probabilities.float()
-    # Keep the existing total boundary fraction for compression comparisons,
-    # but measure learned routing separately, without the forced first token.
-    free_mask = mask[:, 1:]
-    free_probs = probs[:, 1:]
-    learned = {}
-    if free_mask.size:
-        learned["routing/non_forced_boundary_fraction"] = float(free_mask.mean())
-        quantiles = (1, 10, 50, 90, 99)
-        values = np.percentile(free_probs.cpu().numpy(), quantiles)
-        learned.update({f"routing/probability_p{q:02d}": float(v) for q, v in zip(quantiles, values)})
     return {
         "routing/boundary_fraction": starts.size / mask.size,
         "routing/mean_probability": probs.mean().item(),
@@ -108,7 +98,6 @@ def routing_metrics(probabilities, boundaries):
         "routing/chunk_length_p95": float(p95),
         "routing/probability_std": probs.std(correction=0).item(),
         "routing/forced_only_fraction": float((mask.sum(axis=1) == 1).mean()),
-        **learned,
     }
 
 
@@ -471,14 +460,6 @@ def main(cfg: DictConfig) -> None:
                             routing_loss = ratio_loss(p, b, cfg.loss.compression_ratio)
                             weighted_ratio_loss = cfg.loss.ratio_loss_coefficient * routing_loss
                             batch_loss = cross_entropy + weighted_ratio_loss
-                        if log_step and updates == 0:
-                            # Record the actual first training batch at step zero,
-                            # before backward or any optimizer update.
-                            trackio.log({
-                                **routing_metrics(p, b),
-                                **{key: value.item() for key, value in metrics.items()},
-                                "activation/logit_rms": logits.detach().float().square().mean().sqrt().item(),
-                            }, step=0)
                         with record_function("backward"):
                             batch_loss.backward()
                         with record_function("optimizing"):

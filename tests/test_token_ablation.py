@@ -81,8 +81,9 @@ class TokenAblation(unittest.TestCase):
 
             initial = {k: v.clone() for k, v in model.state_dict().items()}
             logs = run()
-            self.assertEqual(logs[0].kwargs["step"], 0)
-            self.assertIn("routing/probability_p50", logs[0].args[0])
+            self.assertEqual(logs[0].kwargs["step"], 1)
+            self.assertIn("train/cross_entropy", logs[0].args[0])
+            self.assertIn("routing/boundary_fraction", logs[0].args[0])
             self.assertEqual(model.seen, list(range(32)))
             self.assertEqual([(c.kwargs["step"], c.args[0]["ablation/budget_steps"])
                               for c in logs if "test/cross_entropy" in c.args[0]],

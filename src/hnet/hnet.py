@@ -135,10 +135,10 @@ class HNet(nn.Module):
 
 
     def forward(self, input_bytes, *, metrics=None):
-        x = self.encoder_sequence_model.compute_hidden_layer(input_bytes, metrics=metrics, stack="encoder")
+        x = self.encoder_sequence_model.compute_hidden_layer(input_bytes)
         encoded, p, b, cu = self.encoder(x)
         encoded = self.increase_dim(encoded)
-        encoded_logits = self.transformer.compute_hidden_layer(encoded, cu=cu, embed=False, metrics=metrics, stack="inner")
+        encoded_logits = self.transformer.compute_hidden_layer(encoded, cu=cu, embed=False)
         z = self.decoder(self.decrease_dim(encoded_logits), p, b, x, cu, metrics=metrics)
-        logits = self.decoder_sequence_model(z, embed=False, metrics=metrics, stack="decoder")
+        logits = self.decoder_sequence_model(z, embed=False)
         return logits, p, b.to(torch.int64)
