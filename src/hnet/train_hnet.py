@@ -180,7 +180,38 @@ def main(cfg: DictConfig) -> None:
     start_step = 0
     start_tokens = 0
     resume = None
-    if cfg.get("resume_pre_decay"):
+    continuation = cfg.get("resume_checkpoint")
+    if continuation and cfg.get("resume_pre_decay"):
+        raise ValueError("Choose only one checkpoint resume mode")
+    completed_rows = 0
+    saved_scheduler = None
+    if continuation:
+        resume = torch.load(continuation, map_location="cpu", weights_only=True)
+        start_step = resume["step"]
+        start_tokens = resume["model_tokens"]
+        original = resume["config"]
+        if (cfg.optimizer.ablation_interval or original["optimizer"].get("ablation_interval", 0)
+                or not 0 < start_step <= cfg.optimizer.steps
+                or resume["scheduler"]["last_epoch"] != start_step
+                or resume.get("updates", start_step) != start_step):
+            raise ValueError("Checkpoint continuation requires an unbranched training schedule")
+        if resume["model_config"] != cfg.model:
+            raise ValueError("Checkpoint model does not match model configuration")
+        for group, keys in {
+            "data": ("name", "revision", "train_split", "batch_size", "shuffle_seed",
+                     "skip_filtered_prefix", "allow_repeat"),
+            "optimizer": ("lr", "beta1", "beta2", "weight_decay", "warmup", "lr_decay", "steps"),
+            "mup": ("enabled", "attention_numerator", "base"),
+        }.items():
+            for key in keys:
+                if original.get(group, {}).get(key) != cfg.get(group, {}).get(key):
+                    raise ValueError(f"Checkpoint continuation requires matching {group}.{key}")
+        if cfg.data.allow_repeat:
+            raise ValueError("Checkpoint continuation requires a one-pass training dataset")
+        completed_rows = start_step * cfg.data.batch_size
+        saved_scheduler = resume["scheduler"]
+        print(f"Restoring update {start_step} of {cfg.optimizer.steps} from {continuation}")
+    elif cfg.get("resume_pre_decay"):
         # This source job consumed the filtered rows in order. Exclude all
         # branches, including the final decay after the saved checkpoint.
         resume = torch.load(cfg.resume_pre_decay, map_location="cpu", weights_only=True)
@@ -208,26 +239,31 @@ def main(cfg: DictConfig) -> None:
         if cfg.data.skip_filtered_prefix < resume["updates"] * cfg.data.batch_size:
             raise ValueError("Excluded prefix is shorter than the source job at checkpoint")
 
-    train_set = load_dataset(
-        cfg.data.name, split=cfg.data.train_split, revision=cfg.data.get("revision"), token=os.getenv("HF_TOKEN") or None
-    ).filter(lambda seq: 'X' not in seq["seq"])
-    skip = cfg.data.get("skip_filtered_prefix", 0)
-    if resume is not None:
-        required = (cfg.optimizer.steps - start_step) * cfg.data.batch_size
-        if len(train_set) - skip < required:
-            raise ValueError(f"Need {required} fresh rows after excluding {skip}")
-        print(f"Excluding {skip} filtered rows before shuffle; using {required} of {len(train_set) - skip}")
-    if skip:
-        train_set = train_set.select(range(skip, len(train_set)))
-    train_set = train_set.map(tokenize, batched=True, remove_columns=train_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
-    train_set = train_set.shuffle(seed=cfg.data.shuffle_seed)
+    train_set = None
+    if start_step < cfg.optimizer.steps:
+        train_set = load_dataset(
+            cfg.data.name, split=cfg.data.train_split, revision=cfg.data.get("revision"), token=os.getenv("HF_TOKEN") or None
+        ).filter(lambda seq: 'X' not in seq["seq"])
+        skip = cfg.data.get("skip_filtered_prefix", 0)
+        if resume is not None and not continuation:
+            required = (cfg.optimizer.steps - start_step) * cfg.data.batch_size
+            if len(train_set) - skip < required:
+                raise ValueError(f"Need {required} fresh rows after excluding {skip}")
+            print(f"Excluding {skip} filtered rows before shuffle; using {required} of {len(train_set) - skip}")
+        if skip:
+            train_set = train_set.select(range(skip, len(train_set)))
+        train_set = train_set.map(tokenize, batched=True, remove_columns=train_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
+        train_set = train_set.shuffle(seed=cfg.data.shuffle_seed)
+        if completed_rows:
+            train_set = train_set.select(range(completed_rows, len(train_set)))
+            print(f"Skipped {completed_rows} previously consumed rows after shuffle")
 
     test_set = load_dataset(
         cfg.data.name, split=cfg.data.test_split, revision=cfg.data.get("revision"), token=os.getenv("HF_TOKEN") or None
     ).filter(lambda seq: 'X' not in seq["seq"])
     test_set = test_set.map(tokenize, batched=True, remove_columns=test_set.column_names, num_proc=cfg.data.num_proc).with_format("torch")
 
-    dataloader = DataLoader(
+    dataloader = None if train_set is None else DataLoader(
         train_set, num_workers=cfg.data.num_workers, batch_size=cfg.data.batch_size, pin_memory=device.type =="cuda"
     )
 
@@ -293,8 +329,9 @@ def main(cfg: DictConfig) -> None:
     if resume is not None:
         base_model.load_state_dict(resume["model"])
         optimizer.load_state_dict(resume["optimizer"])
-        torch.set_rng_state(resume["cpu_rng"])
-        if device.type == "cuda":
+        if resume.get("cpu_rng") is not None:
+            torch.set_rng_state(resume["cpu_rng"])
+        if device.type == "cuda" and resume.get("cuda_rng") is not None:
             torch.cuda.set_rng_state(resume["cuda_rng"], device)
         del resume
 
@@ -308,7 +345,7 @@ def main(cfg: DictConfig) -> None:
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     limit = cfg.optimizer.steps
-    if limit < 1 or len(dataloader) == 0:
+    if limit < 1 or (start_step < limit and not dataloader):
         raise ValueError("Training requires a positive update count and a nonempty dataset")
     warmup = int(cfg.optimizer.warmup * limit)
     decay = int(cfg.optimizer.lr_decay * limit)
@@ -321,7 +358,7 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("Plateau checkpoints require warmup, a plateau and decay on one training path")
     save_steps = plateau_checkpoint_steps(warmup, limit - decay) if save_plateau else set()
     allow_repeat = cfg.data.get("allow_repeat", True)
-    if not allow_repeat and (limit - start_step) * cfg.data.batch_size > len(train_set):
+    if train_set is not None and not allow_repeat and (limit - start_step) * cfg.data.batch_size > len(train_set):
         raise ValueError("Training budget exceeds the available full batches; refusing to reuse rows")
     endpoints = ablation_endpoints(limit, warmup, decay, interval) if interval else []
     if endpoints:
@@ -343,6 +380,8 @@ def main(cfg: DictConfig) -> None:
     # Rebuild the schedule for the new horizon. LambdaLR advances once in
     # its constructor, so the first resumed step uses lambda(start_step).
     scheduler = LambdaLR(optimizer, lr_lambda=lambda_scheduler, last_epoch=start_step - 1)
+    if saved_scheduler is not None:
+        scheduler.load_state_dict(saved_scheduler)
     if start_step:
         print(f"Resumed step {start_step} at LR {outer_group['lr']}; decay after {limit - decay}")
 
@@ -360,6 +399,8 @@ def main(cfg: DictConfig) -> None:
             "step": step,
             "model_config": OmegaConf.to_container(cfg.model, resolve=True),
             "config": OmegaConf.to_container(cfg, resolve=True),
+            "cpu_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
         }
 
     log_training = cfg.trackio.get("log_training", True)
@@ -554,8 +595,6 @@ def main(cfg: DictConfig) -> None:
                             torch.save({
                                 **state(step), "model_tokens": model_bases, "job_tokens": bases_seen,
                                 "updates": updates, "endpoint": endpoint,
-                                "cpu_rng": torch.get_rng_state(),
-                                "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
                             }, snapshot)
                             path = checkpoint.with_name(f"pre-decay-{step}.pt")
                             path.write_bytes(snapshot.getvalue())
@@ -592,11 +631,11 @@ def main(cfg: DictConfig) -> None:
                     if (interval or start_step or not allow_repeat) and step < limit:
                         raise RuntimeError("Training data exhausted; refusing to reuse rows")
 
-        if not interval:
+        if not interval and start_step < limit:
             torch.save({**state(step), "model_tokens": model_bases, "job_tokens": bases_seen}, checkpoint)
             print(f"Saved checkpoint to {checkpoint}")
 
-        if device.type == "cuda" and cfg.profiling.enabled:
+        if events:
             torch.cuda.synchronize()
             times = []
             for (start,end) in events:

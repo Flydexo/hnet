@@ -1,5 +1,6 @@
 device: cuda
 resume_pre_decay: null
+resume_checkpoint: null
 
 optimizer:
   lr: 0.005
