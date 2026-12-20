@@ -358,8 +358,8 @@ def main(cfg: DictConfig) -> None:
         raise ValueError("Plateau checkpoints require warmup, a plateau and decay on one training path")
     save_steps = plateau_checkpoint_steps(warmup, limit - decay) if save_plateau else set()
     allow_repeat = cfg.data.get("allow_repeat", True)
-    if train_set is not None and not allow_repeat and (limit - start_step) * cfg.data.batch_size > len(train_set):
-        raise ValueError("Training budget exceeds the available full batches; refusing to reuse rows")
+    if dataloader is not None and not allow_repeat and limit - start_step > len(dataloader):
+        raise ValueError("Training budget exceeds the available batches; refusing to reuse rows")
     endpoints = ablation_endpoints(limit, warmup, decay, interval) if interval else []
     if endpoints:
         required = (limit + (len(endpoints) - 1) * decay) * cfg.data.batch_size
