@@ -1,122 +1,50 @@
-# H-Net training
+# H-Net for DNA
 
-From the repository root, install the dependencies with `uv sync` and copy
-`.env.example` to `.env`. Set `HF_TOKEN` for Hugging Face authentication and
-`TRACKIO_SERVER_URL` to your Trackio write-access URL. If your server uses a
-separate write token, set `TRACKIO_WRITE_TOKEN` in the same file. Leave the URL
-unset to log locally.
+[![Paper](https://img.shields.io/badge/arXiv-2507.07955-b31b1b)](https://arxiv.org/abs/2507.07955)
+[![Checkpoint](https://img.shields.io/badge/Hugging%20Face-Wide--7-ffd21e)](https://huggingface.co/flydexo/hnet-wide7-hg38-1024)
+[![PyTorch](https://img.shields.io/badge/PyTorch-H--Net-ee4c2c)](https://pytorch.org/)
 
-Run H-Net with Hydra overrides as needed.
+An independent, Transformer-based reproduction of H-Net on hg38. A learned router compresses the sequence before the inner transformer, and the decoder returns the representation to base resolution for next-base prediction.
 
-```sh
-uv run python -m hnet.train_hnet model.n_layers=8 trackio.project=hnet trackio.run_name=hnet-baseline
+## Released checkpoint
+
+| Model | Parameters | Context / window | hg38 test CE | Bits per base |
+|---|---:|---:|---:|---:|
+| [Wide-7](https://huggingface.co/flydexo/hnet-wide7-hg38-1024) | 66.87M | 1,024 / 1,024 | **0.98254** | **1.41750** |
+
+One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg38 test sequences**. The model card includes the downloadable weights and a loading example. [Training job](https://huggingface.co/jobs/flydexo/6b28360b1ba84414f287f1ae)
+
+## Quick start
+
+Install dependencies with `uv sync` and copy `.env.example` to `.env` if you need Hugging Face authentication or remote Trackio logging. On Apple Silicon, use `device=mps`. On NVIDIA, install FlashAttention-2 with `bash scripts/install_flash_attn.sh` on Linux with a compatible CUDA toolkit, then use `uv run --no-sync` to preserve the installed extension.
+
+```bash
+uv run python -m hnet.train_hnet model=base trackio.project=hnet
 ```
 
-Pass `--cfg job` to print the full configuration. Use MPS on Apple Silicon.
-For NVIDIA GPUs, install FlashAttention-2 as described below and run
-`uv run --no-sync python -m hnet.train_hnet device=cuda`. Sequences must have
-equal length divisible by `model.context_len`.
-
-The trainer saves `model.pt` before evaluation in the Hydra run directory.
-Set `checkpoint_path` to override it. The file includes model, optimizer and
-scheduler states, completed steps and resolved configuration. Enable
-`profiling.enabled=true` to write `trace.json` there or set `trace_path`.
-Trackio records the attention backend, loss components and routing statistics.
-With `profiling.enabled=true`, each throughput interval includes
-`performance/model_tflops` and `performance/mfu` (a fraction, so 0.25 means 25%).
-The estimate counts forward and backward linear layers and causal attention
-using the actual routed lengths and sliding window. It excludes elementwise
-operations and EMA. Compilation and trace export can depress measured throughput.
-Set `profiling.peak_tflops=125` to specify dense peak throughput for the training
-precision. A10G and several other CUDA models are detected automatically. Unknown
-devices log TFLOP/s alone until you set a peak.
+Pass `--cfg job` to inspect the resolved Hydra config. The release was trained with `model=wide_7` on the [scaling-laws revision](https://github.com/Flydexo/hnet/tree/45b1cb6437069ba0f26ca270387c66548850e818), which includes the preset and activation checkpointing.
 
 ## Hugging Face Jobs
 
-Authenticate with `hf auth login` and use a writable [Hugging Face Storage
-Bucket](https://huggingface.co/docs/hub/storage-buckets). Create one with
-`hf buckets create YOUR_NAMESPACE/hnet-runs --private` if needed.
-
-```sh
-./scripts/train_hf_job.sh --dry-run YOUR_NAMESPACE/hnet-runs
-./scripts/train_hf_job.sh YOUR_NAMESPACE/hnet-runs -- \
-  optimizer.lr=0.0003 model.n_layers=4 data.batch_size=1 \
-  'data.train_split="train[:100]"' trackio.run_name=hnet-a10g-test
-```
-
-The launcher packages the current Git commit, installs dependencies from
-`uv.lock`, and checks H-Net's CUDA forward and backward passes before training.
-It reuses a compatible FlashAttention-2 wheel under `hnet-cache/flash-attn/`
-in the same bucket. On a cache miss, it builds the wheel with CUDA 13.2 and
-saves it for later jobs. It defaults to `a10g-small` (one NVIDIA
-A10G) with a 60-minute timeout to cover the source build and training. Override
-these with `HNET_JOB_FLAVOR` and `HNET_JOB_TIMEOUT`. Pass
-Hydra overrides after the bucket name or the optional `--` separator.
-They take precedence over the launcher's training defaults. The job starts
-detached and prints the job ID and the command for downloading its outputs. The bucket stores `model.pt` and the run’s
-Trackio training and system metrics. Follow live output with `hf jobs logs --follow JOB_ID`. Set
-`HNET_JOB_NAMESPACE` to run under a Hugging Face organization.
-
-Populate the wheel cache before launching a GPU job with
-`./scripts/train_hf_job.sh --build-wheel YOUR_NAMESPACE/hnet-runs`. This uses a
-CPU-only `cpu-xl` job with eight parallel compiler processes and a two-hour
-timeout. Override these with `HNET_BUILD_JOB_FLAVOR`, `HNET_BUILD_MAX_JOBS`,
-and `HNET_JOB_TIMEOUT`. Use the same bucket for the GPU run.
-
-On a Linux machine with a matching NVIDIA CUDA toolkit and C++ compiler, run
-`uv sync --locked` followed by `scripts/install_flash_attn.sh` to install the
-same extension into the local project environment.
-
-The launcher reads `.env` or `HNET_JOB_SECRETS_FILE`. File values take precedence
-over exported variables. It keeps `TRACKIO_SERVER_URL` and `TRACKIO_WRITE_TOKEN`
-on the launch machine and forwards other job secrets, including `HF_TOKEN`.
-The GPU writes native Trackio JSONL fragments to
-`hnet-runs/RUN/trackio/inbox/` every 15 seconds and flushes on training exit.
-An abrupt container kill can lose the last unsynced interval.
-
-To avoid Cloudflare challenges from HF Jobs, a detached publisher runs on the
-launch machine when a server URL is configured. It needs `uv`, authenticated
-`hf` bucket access, and connectivity to Trackio. It polls every 30 seconds for
-up to 24 hours. Check `outputs/RUN/publisher.log`. If the machine went offline,
-replay the completed run with the printed command. Replay preserves Trackio log
-IDs for deduplication.
+Authenticate with `hf auth login`, then use a writable [HF Storage Bucket](https://huggingface.co/docs/hub/storage-buckets). The launcher packages the current Git commit and runs a CUDA smoke test before training.
 
 ```bash
-uv run --locked python scripts/publish_trackio.py hf://buckets/ORG/BUCKET/hnet-runs/RUN/trackio
+bash scripts/train_hf_job.sh --dry-run YOUR_NAMESPACE/hnet-runs
+bash scripts/train_hf_job.sh YOUR_NAMESPACE/hnet-runs -- \
+    model=base data.batch_size=16 trackio.project=hnet
 ```
 
-See the [Hugging Face Jobs training guide](https://huggingface.co/docs/hub/jobs-training).
+| Setting | Purpose |
+|---|---|
+| `HNET_JOB_FLAVOR`, `HNET_JOB_TIMEOUT` | Select the GPU and time cap |
+| `HNET_JOB_NAMESPACE` | Select the namespace billed for the job |
+| `checkpoint_path`, `trace_path` | Set model and profiler output paths |
+| `profiling.enabled=true` | Save a PyTorch profiler trace and log throughput |
 
-## TODO
-- [x] profiling/optimizations
-    - [x] log flops
-    - [x] flashattention2
-    - [x] EMA
-    - [x] mixed precision
-    - [ ] torch.compile max-autotune
-    - [ ] fused kernels/graphs
-- [x] to fix
-  - [x] fix VLA (RoPE, EMA)
-- [x] sliding-window attention
-- [ ] ablations + scaling laws
-- [ ] use scratch for dataset
-- [ ] full DNA run
-- [ ] arc agi 1 & 2
-- [ ] pixel art 
-- [ ] svg
-- [ ] Muon & other optimizers
+The bucket stores the final checkpoint and Trackio fragments. Replay them with `uv run --locked python scripts/publish_trackio.py hf://buckets/ORG/BUCKET/hnet-runs/RUN/trackio`. The launcher caches FlashAttention-2 wheels. Use `--build-wheel` to populate the cache on a CPU build job.
 
+## Paper
 
-# Optimization
+> “segmentation strategies learned jointly with the rest of the model”
 
-Baseline: 
-```
-Tok/s: 125,145
-Peak VRAM: 365.0 MB
-```
-
-VLA kernel:
-```
-Tok/s: 388,585
-Peak VRAM: 805 MB
-```
+Sukjun Hwang, Brandon Wang, and Albert Gu. *Dynamic Chunking for End-to-End Hierarchical Sequence Modeling* (2025). [arXiv:2507.07955](https://arxiv.org/abs/2507.07955)
