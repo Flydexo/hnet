@@ -12,7 +12,7 @@ An independent, Transformer-based reproduction of H-Net on hg38. A learned route
 |---|---:|---:|---:|---:|
 | [Wide-7](https://huggingface.co/flydexo/hnet-wide7-hg38-1024) | 66.87M | 1,024 / 1,024 | **0.98254** | **1.41750** |
 
-One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg38 test sequences**. The model card includes the downloadable weights and a loading example. [Training job](https://huggingface.co/jobs/flydexo/6b28360b1ba84414f287f1ae)
+One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg38 test sequences**. The model card includes the downloadable weights and a loading example.
 
 [DNA chunk explorer](https://huggingface.co/spaces/flydexo/hnet-dna-chunk-explorer) · [Trackio dashboard](https://huggingface.co/spaces/flydexo/hnet-wide7-1024-trackio)
 
