@@ -16,6 +16,8 @@ One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg
 
 [DNA chunk explorer](https://huggingface.co/spaces/flydexo/hnet-dna-chunk-explorer) · [Trackio dashboard](https://huggingface.co/spaces/flydexo/hnet-wide7-1024-trackio)
 
+![DNA Chunk Explorer showing a 100-base example split into 36 colored chunks](./docs/images/dna-chunk-explorer.jpg)
+
 ## Quick start
 
 Install dependencies with `uv sync` and copy `.env.example` to `.env` if you need Hugging Face authentication or remote Trackio logging. On Apple Silicon, use `device=mps`. On NVIDIA, install FlashAttention-2 with `bash scripts/install_flash_attn.sh` on Linux with a compatible CUDA toolkit, then use `uv run --no-sync` to preserve the installed extension.
