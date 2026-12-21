@@ -14,6 +14,8 @@ An independent, Transformer-based reproduction of H-Net on hg38. A learned route
 
 One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg38 test sequences**. The model card includes the downloadable weights and a loading example. [Training job](https://huggingface.co/jobs/flydexo/6b28360b1ba84414f287f1ae)
 
+[DNA chunk explorer](https://huggingface.co/spaces/flydexo/hnet-dna-chunk-explorer) · [Trackio dashboard](https://huggingface.co/spaces/flydexo/hnet-wide7-1024-trackio)
+
 ## Quick start
 
 Install dependencies with `uv sync` and copy `.env.example` to `.env` if you need Hugging Face authentication or remote Trackio logging. On Apple Silicon, use `device=mps`. On NVIDIA, install FlashAttention-2 with `bash scripts/install_flash_attn.sh` on Linux with a compatible CUDA toolkit, then use `uv run --no-sync` to preserve the installed extension.
