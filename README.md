@@ -6,6 +6,8 @@
 
 An independent, Transformer-based reproduction of H-Net on hg38. A learned router compresses the sequence before the inner transformer, and the decoder returns the representation to base resolution for next-base prediction.
 
+For **raw-byte experiments on one A10G or A100**, see the [native C++/CUDA trainer and inference engine](native/README.md). It targets the base 4/8/4 model with a 512-byte context and provides resumable training, Trackio, held-out scoring and PyTorch-compatible weights. The Wide-7 release below has different dimensions.
+
 ## Released checkpoint
 
 | Model | Parameters | Context / window | hg38 test CE | Bits per base |
