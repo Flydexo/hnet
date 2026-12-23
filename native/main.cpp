@@ -1,3 +1,4 @@
+#include "arc/decode.h"
 #include "benchmark.h"
 #include "graph.h"
 #include "training.h"
@@ -229,7 +230,9 @@ int main_impl(int argc, char **argv) {
     if (dev == "cuda")
         guard.emplace(c10::cuda::getStreamFromPool());
 #endif
-    Model model(at::Device(dev), vocab, bf16, scale);
+    auto arch = o.get("arch", "hnet");
+    check(arch == "hnet" || arch == "transformer", "Invalid architecture");
+    Model model(at::Device(dev), vocab, bf16, scale, arch == "transformer");
     if (mode == "train" || mode == "eval") {
         Config cfg(o);
         bool prepared = o.integer("prepared", 0, 0, 1), verify = o.integer("verify", 0, 0, 1);
@@ -250,7 +253,10 @@ int main_impl(int argc, char **argv) {
         }
     } else {
         initialize(model, init);
-        if (mode == "generate" || mode == "predict") {
+        if (mode == "arc") {
+            check(!init.empty(), "Set init");
+            arc_decode(model, o);
+        } else if (mode == "generate" || mode == "predict") {
             check(!init.empty(), "Set init");
             generate(model, o, mode == "predict");
         } else if (mode == "bench")

@@ -216,7 +216,9 @@ inline Tensor process(Model &model, const Config &cfg, const Batch &batch, bool 
             count = count / context;
         }
         auto r = cfg.ratio;
-        auto ratio = (r / (r - 1) * ((r - 1) * prob * count + (1 - prob) * (1 - count))).sum();
+        auto ratio =
+            model.flat ? at::zeros_like(ce)
+                       : (r / (r - 1) * ((r - 1) * prob * count + (1 - prob) * (1 - count))).sum();
         auto loss = ce / batch.valid + ratio * (cfg.coefficient / rows);
         if (train)
             loss.backward();

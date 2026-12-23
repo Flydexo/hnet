@@ -25,14 +25,14 @@ struct Decode {
 struct Model {
     at::Device device;
     int vocab;
-    bool bf16;
+    bool bf16, flat;
     double scale;
     std::map<std::string, Tensor> weights, unused;
     Tensor rope, mask;
     // Nonzero only during CUDA graph warmup and capture.
     int capacity = 0;
     Tensor overflow;
-    Model(at::Device dev, int vocab, bool bf16, double scale);
+    Model(at::Device dev, int vocab, bool bf16, double scale, bool flat = false);
     Output forward(Tensor ids, Tensor lengths = {}, Decode *prefill = nullptr);
     Tensor next(int token, Decode &cache);
     void inference();

@@ -121,21 +121,25 @@ static Tensor attend(Tensor qkv, const Layout &l, Tensor mask, double scale, Cac
     return at::cat(out);
 }
 
-Model::Model(at::Device dev, int vocab, bool bf16, double scale)
-    : device(dev), vocab(vocab), bf16(bf16), scale(scale) {
+Model::Model(at::Device dev, int vocab, bool bf16, double scale, bool flat)
+    : device(dev), vocab(vocab), bf16(bf16), flat(flat), scale(scale) {
     at::NoGradGuard guard;
     auto matrix = [&](std::string name, int out, int in, int fan = 0) {
         double r = 1. / std::sqrt(fan ? fan : in);
         return weights[name] = at::empty({out, in}).uniform_(-r, r);
     };
-    weights["embedding"] = at::randn({vocab, outer});
-    weights["router"] = at::eye(outer).repeat({2, 1});
-    weights["increase"] = at::zeros({inner - outer});
-    weights["skip"] = at::zeros({outer, outer});
+    weights["embedding"] = at::randn({vocab, flat ? inner : outer});
+    if (!flat) {
+        weights["router"] = at::eye(outer).repeat({2, 1});
+        weights["increase"] = at::zeros({inner - outer});
+        weights["skip"] = at::zeros({outer, outer});
+    }
     for (std::string stack : {"enc", "core", "dec"}) {
+        if (flat && stack != "core")
+            continue;
         int d = stack == "core" ? inner : outer;
         int active = 8 * d / 3, f = (active + 15) / 16 * 16;
-        for (int i = 0; i < (stack == "core" ? 8 : 4); ++i) {
+        for (int i = 0; i < (flat ? 10 : stack == "core" ? 8 : 4); ++i) {
             auto k = stack + "_" + std::to_string(i) + "_";
             weights[k + "n1"] = at::ones({d});
             weights[k + "n2"] = at::ones({d});
@@ -147,13 +151,15 @@ Model::Model(at::Device dev, int vocab, bool bf16, double scale)
         }
         weights[stack + "_norm"] = at::ones({d});
     }
-    matrix("lm", vocab, outer);
-    unused["encoder_sequence_model.lm_head.weight"] =
-        at::empty({vocab, outer}).uniform_(-.125, .125);
-    unused["decoder_sequence_model.embedding.weight"] = at::randn({vocab, outer});
-    unused["transformer.embedding.weight"] = at::randn({1, inner});
-    unused["transformer.lm_head.weight"] =
-        at::empty({1, inner}).uniform_(-1. / sqrt(inner), 1. / sqrt(inner));
+    matrix("lm", vocab, flat ? inner : outer);
+    if (!flat) {
+        unused["encoder_sequence_model.lm_head.weight"] =
+            at::empty({vocab, outer}).uniform_(-.125, .125);
+        unused["decoder_sequence_model.embedding.weight"] = at::randn({vocab, outer});
+        unused["transformer.embedding.weight"] = at::randn({1, inner});
+        unused["transformer.lm_head.weight"] =
+            at::empty({1, inner}).uniform_(-1. / sqrt(inner), 1. / sqrt(inner));
+    }
     for (auto &[k, w] : weights)
         w = w.to(dev).set_requires_grad(true);
     auto angles = at::arange(context, at::kFloat).unsqueeze(1) *
@@ -177,7 +183,7 @@ Tensor Model::norm(const Tensor &x, const std::string &k) const {
 }
 Tensor Model::stack(Tensor x, std::string name, const Layout &l, Decode *decode) {
     int d = x.size(-1);
-    for (int i = 0; i < (name == "core" ? 8 : 4); ++i) {
+    for (int i = 0; i < (flat ? 10 : name == "core" ? 8 : 4); ++i) {
         auto k = name + "_" + std::to_string(i) + "_";
         auto qkv = linear(norm(x, k + "n1"), k + "qkv").view({-1, 3, d / head, head});
         auto y =
@@ -212,7 +218,15 @@ Output Model::forward(Tensor ids, Tensor lengths, Decode *prefill) {
           "Prefill needs one unpadded prompt and a fresh cache");
     auto time = at::arange(T, ids.options().dtype(at::kInt));
     Layout full{{}, time.repeat({B}), T};
-    auto x = stack(at::embedding(weights.at("embedding"), ids.flatten()), "enc", full, prefill);
+    auto embedding = at::embedding(weights.at("embedding"), ids.flatten());
+    if (flat) {
+        auto y = stack(embedding, "core", full, prefill);
+        if (prefill)
+            prefill->position = T;
+        auto p = at::ones({B, T}, rope.options());
+        return {linear(y, "lm").view({B, T, vocab}), p, p > 0};
+    }
+    auto x = stack(embedding, "enc", full, prefill);
     auto qk = linear(x, "router").view({B, T, 2, outer}).unbind(2);
     auto q = normalize(qk[0].slice(1, 1)), k = normalize(qk[1].slice(1, 0, T - 1));
     auto sim = (q * k).sum(-1);
@@ -264,7 +278,12 @@ Tensor Model::next(int token, Decode &c) {
     check(c.position < context && token >= 0 && token < vocab, "Invalid decode position or token");
     auto position = [&](int i) { return at::full({1}, i, rope.options().dtype(at::kInt)); };
     Layout full{{}, position(c.position), c.position + 1};
-    auto x = stack(weights.at("embedding").slice(0, token, token + 1), "enc", full, &c);
+    auto embedding = weights.at("embedding").slice(0, token, token + 1);
+    if (flat) {
+        ++c.position;
+        return linear(stack(embedding, "core", full, &c), "lm").to(at::kFloat);
+    }
+    auto x = stack(embedding, "enc", full, &c);
     auto qk = linear(x, "router").chunk(2, -1);
     auto p = c.position ? ((1 - (normalize(qk[0]) * c.previous_key).sum()) * .5).clamp(0, 1)
                         : at::ones({}, x.options());

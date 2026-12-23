@@ -15,20 +15,29 @@ inline State canonical(Model &model, bool gradients = false) {
         auto &w = model.weights.at(k);
         return gradients ? w.grad() : w.detach();
     };
-    out["encoder_sequence_model.embedding.weight"] = get("embedding");
-    out["decoder_sequence_model.lm_head.weight"] = get("lm");
-    out["increase_dim.vector"] = get("increase");
-    out["decoder.linear.weight"] = get("skip");
-    auto qk = get("router").chunk(2, 0);
-    out["encoder.q.weight"] = qk[0];
-    out["encoder.k.weight"] = qk[1];
+    if (model.flat) {
+        out["embedding.weight"] = get("embedding");
+        out["lm_head.weight"] = get("lm");
+    } else {
+        out["encoder_sequence_model.embedding.weight"] = get("embedding");
+        out["decoder_sequence_model.lm_head.weight"] = get("lm");
+        out["increase_dim.vector"] = get("increase");
+        out["decoder.linear.weight"] = get("skip");
+        auto qk = get("router").chunk(2, 0);
+        out["encoder.q.weight"] = qk[0];
+        out["encoder.k.weight"] = qk[1];
+    }
     for (std::string s : {"enc", "core", "dec"}) {
         std::string name = s == "core"  ? "transformer."
                            : s == "enc" ? "encoder_sequence_model."
                                         : "decoder_sequence_model.";
+        if (model.flat && s != "core")
+            continue;
+        if (model.flat)
+            name = "";
         out[name + "norm.weight"] = get(s + "_norm");
         int active = 8 * (s == "core" ? inner : outer) / 3;
-        for (int i = 0; i < (s == "core" ? 8 : 4); ++i) {
+        for (int i = 0; i < (model.flat ? 10 : s == "core" ? 8 : 4); ++i) {
             auto k = s + "_" + std::to_string(i) + "_",
                  prefix = name + "layers." + std::to_string(i) + ".layers.";
             out[prefix + "0.norm.weight"] = get(k + "n1");
