@@ -63,14 +63,14 @@ def train(root, dest, size):
         f.truncate(size)
 
 
-def prompts(root, dest):
+def prompts(root, dest, context=4096):
     with dest.open("w") as f:
         for _, task in tasks(root, "evaluation"):
             for test in task["test"]:
                 for t in range(3):
                     prompt = b"\x8e" + b"".join(pair(p, t) for p in task["train"])
                     prompt += b"\x8c" + grid(test["input"], t) + b"\x8d"
-                    print(*prompt[-512:], file=f)
+                    print(*prompt[-context:], file=f)
 
 
 def score(root, dest):
@@ -118,10 +118,11 @@ if __name__ == "__main__":
     p.add_argument("mode", choices=["train", "prompts", "score"])
     p.add_argument("data", type=Path)
     p.add_argument("path", type=Path)
+    p.add_argument("--context", type=int, default=4096)
     args = p.parse_args()
     if args.mode == "train":
         train(args.data, args.path, 6000 * 32 * 512 + 1)
     elif args.mode == "prompts":
-        prompts(args.data, args.path)
+        prompts(args.data, args.path, args.context)
     else:
         score(args.data, args.path)

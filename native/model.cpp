@@ -102,8 +102,9 @@ static Tensor attend(Tensor qkv, const Layout &l, Tensor mask, double scale, Cac
     if (qkv.is_cuda() && qkv.scalar_type() == at::kBFloat16) {
         auto q = qkv.unbind(-3);
         std::optional<Tensor> cu = packed ? std::make_optional(l.cu) : std::nullopt;
-        auto result = at::_flash_attention_forward(q[0], q[1], q[2], cu, cu, t, t, 0., true, false,
-                                                   scale, packed ? -1 : window - 1, 0);
+        auto result =
+            at::_flash_attention_forward(q[0], q[1], q[2], cu, cu, t, t, 0., true, false, scale,
+                                         packed || window >= t ? -1 : window - 1, 0);
         return std::get<0>(result).reshape({-1, h * head});
     }
 #endif

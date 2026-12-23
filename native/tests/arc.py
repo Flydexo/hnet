@@ -21,11 +21,11 @@ def test():
             assert decode(list(grid(cells, t)), t) == cells
     install_adapter()
     torch.set_num_threads(2)
-    ref = Transformer(256, 128, 10, 8, 512, window_size=256, use_mup=True)
+    ref = Transformer(256, 128, 10, 8, 4096, window_size=4096, use_mup=True)
     set_base_shapes(ref, None, rescale_params=False)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)
-        prompt = bytes(range(256)) * 2
+        prompt = bytes(range(256)) * 16
         (path / "input").write_bytes(prompt)
         cmd = [
             "native/build/hnet",

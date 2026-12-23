@@ -5,5 +5,5 @@ en_heads: 4
 d_hidden: 128
 n_layers: 8
 n_heads: 8
-context_len: 512
-window_size: 256
+context_len: 4096
+window_size: 4096

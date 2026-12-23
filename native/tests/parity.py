@@ -85,7 +85,7 @@ def compare(args, path):
     torch.set_num_threads(4)
     if not args.external_flash:
         install_adapter()
-    model = HNet(256, 512, 64, 4, 4, 128, 8, 8, 256, use_mup=True)
+    model = HNet(256, args.context, 64, 4, 4, 128, 8, 8, args.window, use_mup=True)
     set_base_shapes(model, None, rescale_params=False)
     with torch.no_grad():
         model.decoder.linear.weight.normal_(0, 0.02)
@@ -95,6 +95,8 @@ def compare(args, path):
     cmd = [
         args.binary,
         "probe",
+        f"context_len={args.context}",
+        f"window_size={args.window}",
         f"init={weights}",
         f"out={path}",
         f"length={args.length}",
@@ -177,6 +179,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="native/build/hnet")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--context", type=int, default=512)
+    parser.add_argument("--window", type=int, default=256)
     parser.add_argument("--length", default=512, type=int)
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--external-flash", action="store_true")

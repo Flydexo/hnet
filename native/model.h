@@ -5,7 +5,8 @@
 
 namespace hn {
 using at::Tensor;
-constexpr int context = 512, window = 256, outer = 64, inner = 128, head = 16;
+inline int context = 4096, window = 4096;
+constexpr int outer = 64, inner = 128, head = 16;
 
 struct Output {
     Tensor logits, p, b;

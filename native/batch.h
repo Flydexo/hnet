@@ -15,7 +15,7 @@ struct Shard {
         if (prepared) {
             records = std::make_unique<Dataset>(path);
             auto h = *records->header;
-            check(h.context == context && h.vocab == unsigned(vocab),
+            check(h.context == unsigned(context) && h.vocab == unsigned(vocab),
                   "Dataset context/vocab mismatch");
             if (verify)
                 records->verify();

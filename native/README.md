@@ -2,7 +2,9 @@
 
 The C++20 executable owns data loading, optimization, evaluation, checkpointing and generation. It links to LibTorch for tensors, autograd, FlashAttention and fused AdamW. The CUDA source implements rotary embeddings, SwiGLU, packing for graph replay, and a warp scan that combines segmented EMA, expansion and the straight-through routing gradient. Python is used for the Trackio observer, optional file conversion and reference tests.
 
-The fixed model has 4 encoder, 8 inner and 4 decoder layers, widths 64/128/64, 4/8/4 heads, a 512-token context and a 256-token outer window. Inner attention is causal over each example's packed chunks. The SwiGLU projections have 170 and 341 active channels. Unused lanes stay zero to align the GEMMs. The default attention scale is 1/16, matching the base μP recipe. There is no multi-GPU code.
+The fixed model has 4 encoder, 8 inner and 4 decoder layers, widths 64/128/64, 4/8/4 heads, a 4,096-token context and full causal attention. Inner attention is causal over each example's packed chunks. The SwiGLU projections have 170 and 341 active channels. Unused lanes stay zero to align the GEMMs. The default attention scale is 1/16, matching the base μP recipe. There is no multi-GPU code.
+
+See the [ARC-AGI-1 comparison](arc/README.md) for dataset preparation, evaluation and results against a similarly sized Transformer.
 
 ## Build once
 
@@ -21,7 +23,7 @@ The default CUDA targets are SM80 and SM86. A standalone LibTorch installation a
 
 ## Compare datasets
 
-Supply raw binary files directly. UTF-8 text works as-is. Every byte from 0 to 255 is a distinct token. The loader memory maps each file, shuffles 512-byte windows and prefetches the next batch in pinned memory on CUDA. One lookahead byte connects adjacent windows. Each within-file transition appears exactly once per pass, including the tail. Padding uses a separate target sentinel. For independent documents, use `train=@files.txt` with one file path per line, relative to the working directory. Each file needs at least two bytes. There are no targets between files.
+Supply raw binary files directly. UTF-8 text works as-is. Every byte from 0 to 255 is a distinct token. The loader memory maps each file, shuffles 4,096-byte windows and prefetches the next batch in pinned memory on CUDA. One lookahead byte connects adjacent windows. Each within-file transition appears exactly once per pass, including the tail. Padding uses a separate target sentinel. For independent documents, use `train=@files.txt` with one file path per line, relative to the working directory. Each file needs at least two bytes. There are no targets between files.
 
 ```bash
 for corpus in books code; do
@@ -39,6 +41,8 @@ Arguments override earlier entries, including entries from `@file.cfg`. See [bas
 
 | Option | Meaning |
 |---|---|
+| `context_len`, `window_size` | Both default to 4,096. Use `context_len=512 window_size=256` for the original runs. Match the context when preparing data. |
+| `arch` | `hnet` or `transformer`. The latter selects a 10-layer 128-wide model with 8 heads. |
 | `batch`, `micro` | Windows per optimizer update and per forward pass. Micro defaults to batch. Gradients are weighted by true target and row counts. |
 | `lr`, `beta1`, `beta2`, `weight_decay`, `clip` | AdamW, matrix-only decay and global gradient clipping. |
 | `steps`, `warmup`, `decay` | Total updates, linear warmup fraction and square-root decay fraction with a plateau between them. |
@@ -81,7 +85,7 @@ native/run bench init="$weights" batch=32 warmups=5 iterations=50 decode=64 out=
 native/build/hnet export init=outputs/bytes-books/last.pt output=exported.safetensors
 ```
 
-`predict` writes logits [1,T,256], boundary probabilities and hard decisions [1,T] as FP32. Both commands take a literal `prompt` or a binary `input` of 1–512 bytes. Generation writes the prompt followed by sampled bytes. Zero temperature is greedy. Prompt length plus new bytes must be at most 513. Prompt prefill initializes all three KV caches, the previous routing key and the EMA state. The inner cache advances only on a boundary. The benchmark reports warmed batched forward throughput separately from sequential cached decoding.
+`predict` writes logits [1,T,256], boundary probabilities and hard decisions [1,T] as FP32. Both commands take a literal `prompt` or a binary `input` of 1–4,096 bytes. Generation writes the prompt followed by sampled bytes. Zero temperature is greedy. Prompt length plus new bytes must be at most context_len + 1. Prompt prefill initializes all three KV caches, the previous routing key and the EMA state. The inner cache advances only on a boundary. The benchmark reports warmed batched forward throughput separately from sequential cached decoding.
 
 Safetensors use the original Python names, shapes and split projections, including parameters unused by the forward path. Import with `init=model.safetensors` or load a native export in Python.
 
@@ -90,7 +94,7 @@ from hnet.hnet import HNet
 from mup import set_base_shapes
 from safetensors.torch import load_file, save_file
 
-model = HNet(256, 512, 64, 4, 4, 128, 8, 8, 256, use_mup=True)
+model = HNet(256, 4096, 64, 4, 4, 128, 8, 8, 4096, use_mup=True)
 set_base_shapes(model, None, rescale_params=False)
 model.load_state_dict(load_file("exported.safetensors"), strict=True)
 save_file(model.state_dict(), "from_python.safetensors")

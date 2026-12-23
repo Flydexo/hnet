@@ -36,6 +36,8 @@ void train(Model &m, const Config &cfg, Options &o, const Corpus &data, const Co
           "repeat", "warmup",       "decay", "beta1", "beta2",    "weight_decay", "clip",
           "ratio",  "ratio_weight", "graph", "bf16",  "prepared", "verify"})
         signature += "|" + std::string(key) + "=" + o.resolved.at(key);
+    if (context != 512 || window != 256)
+        signature += "|context=" + std::to_string(context) + "|window=" + std::to_string(window);
     Adam adam(m);
     Progress s;
     if (!resume.empty())
@@ -118,16 +120,16 @@ void generate(Model &m, Options &o, bool scores) {
     std::string prompt = o.get("prompt"), dest = o.get("output");
     std::string input = o.get("input");
     if (!input.empty()) {
-        check(prompt.empty() && fs::file_size(input) <= context,
-              "Choose prompt or input of <=512 bytes");
+        check(prompt.empty() && fs::file_size(input) <= size_t(context),
+              "Choose prompt or input within context_len");
         std::ifstream file(input, std::ios::binary);
         prompt.assign(std::istreambuf_iterator<char>(file), {});
     }
     auto n = scores ? 0 : o.integer("new", 64, 1, context);
     auto temp = o.real("temperature", "1", 0, 100);
     o.finish();
-    check(!prompt.empty() && prompt.size() + n <= context + 1,
-          "Need a nonempty prompt and prompt + new <= 513");
+    check(!prompt.empty() && prompt.size() + n <= size_t(context + 1),
+          "Need a nonempty prompt and prompt + new <= context_len + 1");
     check(!dest.empty() && !fs::exists(dest), "Specify an unused output path");
     at::NoGradGuard guard;
     m.inference();
@@ -211,6 +213,8 @@ int main_impl(int argc, char **argv) {
         prepare(o);
         return 0;
     }
+    context = o.integer("context_len", 4096, 2, 4096);
+    window = o.integer("window_size", context, 1, context);
     at::set_num_threads(o.integer("threads", 4, 1, 256));
     at::manual_seed(o.integer("seed", 0));
 #ifdef HNET_CUDA

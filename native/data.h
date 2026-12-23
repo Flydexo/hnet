@@ -32,7 +32,7 @@ inline uint64_t digest(uint64_t h, const uint32_t *row, size_t count) {
 inline void prepare(Options &o) {
     auto format = o.get("format", "bytes"), input = o.get("input", "-"), path = o.get("output");
     Header h;
-    h.context = o.integer("context", 512, 512, 512);
+    h.context = o.integer("context_len", 4096, 2, 4096);
     h.vocab = o.integer("vocab", format == "bytes" ? 256 : 6, 2);
     o.finish();
     check(format == "dna" || format == "fasta" || format == "ids" || format == "bytes",

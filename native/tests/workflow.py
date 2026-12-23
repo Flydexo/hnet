@@ -20,6 +20,8 @@ def run(mode, *, fail=False, **kwargs):
             mode,
             "device=cpu",
             "threads=1",
+            "context_len=512",
+            "window_size=256",
             *(f"{k}={v}" for k, v in kwargs.items()),
         ],
         text=True,
@@ -106,7 +108,10 @@ def test(root):
         "train", fail=True, out=root / "bad", repeat=0, **opts
     )
     records = root / "records"
-    subprocess.run([BINARY, "prepare", f"input={raw}", f"output={records}"], check=True)
+    subprocess.run(
+        [BINARY, "prepare", "context_len=512", f"input={raw}", f"output={records}"],
+        check=True,
+    )
     (packed,) = run(
         "eval", init=model, val=records, out=root / "packed", prepared=1, verify=1
     )

@@ -21,17 +21,17 @@ rng = random.Random(42)
 for name, n in (("train", 4194305), ("val", 1048577)):
     (Path(sys.argv[1]) / name).write_bytes(rng.randbytes(n))
 PYDATA
-"$bin" train train="$work/train" val="$work/val" out="$work/run" steps=30 batch=32 log_every=10 eval_batches=3 lr=0.0003
-"$bin" eval init="$work/run/model.safetensors" val="$work/val" out="$work/test" batch=32
-"$bin" bench init="$work/run/model.safetensors" out="$work/bench" batch=32
-"$bin" bench init="$work/run/model.safetensors" out="$work/large" batch=128
-"$bin" train train="$work/train" out="$work/train128" steps=30 batch=128 log_every=10 lr=0.0003
+"$bin" train context_len=512 window_size=256 train="$work/train" val="$work/val" out="$work/run" steps=30 batch=32 log_every=10 eval_batches=3 lr=0.0003
+"$bin" eval context_len=512 window_size=256 init="$work/run/model.safetensors" val="$work/val" out="$work/test" batch=32
+"$bin" bench context_len=512 window_size=256 init="$work/run/model.safetensors" out="$work/bench" batch=32
+"$bin" bench context_len=512 window_size=256 init="$work/run/model.safetensors" out="$work/large" batch=128
+"$bin" train context_len=512 window_size=256 train="$work/train" out="$work/train128" steps=30 batch=128 log_every=10 lr=0.0003
 failed=0
 python native/tests/parity.py --device cuda --length 257 --cache || failed=1
 python native/tests/parity.py --device cuda --bf16 --length 512 || failed=1
 for ratio in 0 0.625 0.01; do
     echo "graph=$ratio"
-    "$bin" train train="$work/train" out="$work/g$ratio" batch=32 steps=15 graph="$ratio" lr=0.0003 log_every=5
+    "$bin" train context_len=512 window_size=256 train="$work/train" out="$work/g$ratio" batch=32 steps=15 graph="$ratio" lr=0.0003 log_every=5
 done
 python - "$work" <<'PYGRAPH'
 import json,sys
@@ -49,7 +49,7 @@ for cap in (0.625,0.01):
 PYGRAPH
 for ratio in 0 0.625; do
     echo "batch=8 graph=$ratio"
-    "$bin" train train="$work/train" out="$work/small$ratio" batch=8 steps=30 graph="$ratio" lr=0.0003 log_every=10
+    "$bin" train context_len=512 window_size=256 train="$work/train" out="$work/small$ratio" batch=8 steps=30 graph="$ratio" lr=0.0003 log_every=10
 done
 python native/tests/workflow.py
 exit "$failed"
