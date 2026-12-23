@@ -9,6 +9,7 @@ inline void arc_decode(Model &m, Options &o) {
     std::ifstream in(o.get("input"));
     std::ofstream out(o.get("output"));
     int batch = o.integer("batch", 64, 1, 512);
+    bool raw = o.integer("raw", 0, 0, 1);
     o.finish();
     check(in.good() && out.good() && m.vocab == 256, "Invalid ARC files or vocab");
     at::NoGradGuard guard;
@@ -52,11 +53,12 @@ inline void arc_decode(Model &m, Options &o) {
             std::vector<int> next;
             for (size_t j = 0; j < active.size(); ++j) {
                 int i = active[j];
-                bool single = step >= 2 && cells[i] == 1;
+                bool single = !raw && step >= 2 && cells[i] == 1;
                 int lo = step < 2 ? 110
                          : single ? 100
                                   : 0,
                     hi = step < 2 ? 140
+                         : raw ? 10
                          : single ? 110
                                   : 100;
                 auto p = logits.data_ptr<float>() + j * 256;
@@ -66,7 +68,7 @@ inline void arc_decode(Model &m, Options &o) {
                 if (step == 1)
                     cells[i] = (result[i][0] - 109) * (token - 109);
                 if (step >= 2)
-                    cells[i] -= single ? 1 : 2;
+                    cells[i] -= (raw || single) ? 1 : 2;
                 if (step == 0 || cells[i] > 0)
                     next.push_back(i);
             }
