@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# The binary writes JSONL locally even if the Trackio process is unavailable.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+binary=${HNET_BINARY:-$here/build/hnet}
+case "${1:-}" in
+  train|eval|bench) ;;
+  *) exec "$binary" "$@" ;;
+esac
+out=
+config=run.cfg
+extra=("--name" "")
+for arg in "$@"; do
+  case "$arg" in
+    out=*) out=${arg#out=} ;;
+    resume=?*) config=resume.cfg; extra+=(--resume) ;;
+  esac
+done
+if [[ -z "$out" ]]; then
+  echo 'Pass out=RUN_DIRECTORY explicitly to native/run' >&2
+  exit 2
+fi
+export HNET_REVISION=$(git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown)
+extra[1]=${HNET_RUN_NAME:-$(basename "$out")}
+"$binary" "$@" | {
+  "${PYTHON:-python3}" "$here/track.py" --config "$out/$config" "${extra[@]}" || {
+    echo 'Trackio failed. Keeping training active. Replay metrics.jsonl after the run.' >&2
+    cat
+    exit 1
+  }
+}

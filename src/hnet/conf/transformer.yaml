@@ -7,7 +7,8 @@ model:
   d_hidden: 128
   n_layers: 10
   n_heads: 16
-  context_len: 512
+  context_len: 4096
+  window_size: 4096
 
 trackio:
   run_name: transformer
