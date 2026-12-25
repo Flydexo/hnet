@@ -6,15 +6,17 @@
 
 An independent, Transformer-based reproduction of H-Net on hg38. A learned router compresses the sequence before the inner transformer, and the decoder returns the representation to base resolution for next-base prediction.
 
-For **raw-byte experiments on one A10G or A100**, see the [native C++/CUDA trainer and inference engine](native/README.md). It targets the base 4/8/4 model with a 4,096-byte context and full causal attention and provides resumable training, Trackio, held-out scoring and PyTorch-compatible weights. The Wide-7 release below has different dimensions.
-
 ## Released checkpoint
 
 | Model | Parameters | Context / window | hg38 test CE | Bits per base |
 |---|---:|---:|---:|---:|
 | [Wide-7](https://huggingface.co/flydexo/hnet-wide7-hg38-1024) | 66.87M | 1,024 / 1,024 | **0.98254** | **1.41750** |
 
-One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg38 test sequences**. The model card includes the downloadable weights and a loading example. [Training job](https://huggingface.co/jobs/flydexo/6b28360b1ba84414f287f1ae)
+One full pass over **2.779B input bases**, evaluated on all **37,696 eligible hg38 test sequences**. The model card includes the downloadable weights and a loading example.
+
+[DNA chunk explorer](https://huggingface.co/spaces/flydexo/hnet-dna-chunk-explorer) · [Trackio dashboard](https://huggingface.co/spaces/flydexo/hnet-wide7-1024-trackio)
+
+![DNA Chunk Explorer showing a 100-base example split into 36 colored chunks](./docs/images/dna-chunk-explorer.jpg)
 
 ## Quick start
 
